@@ -94,8 +94,6 @@ struct Pane {
     opened: Instant,
     /// Where it belonged, and where the desktop put it instead, the last time.
     refused: Option<((i32, i32), (i32, i32))>,
-    /// Whether a popup was open in it at the last look.
-    popup: bool,
 }
 
 impl Pane {
@@ -213,7 +211,7 @@ impl Looks {
                     // Most of these are answers to our own moves. What counts is where the windows come to rest.
                     // Right after a window opens, WSL first tells of a place where it isn't.
                     Change::Moved => controls.dock.has_moved(!self.pane.as_ref().is_some_and(|pane| pane.opened.elapsed() < OPENING)),
-                    Change::Grabbed => controls.bar_was_clicked(is_pane),
+                    Change::Grabbed => controls.bar_was_clicked(),
                     Change::Minimized if !is_pane => self.minimized = true,
                     Change::Minimized => {}
                     Change::GotKeys | Change::Shown | Change::Redraw => {
@@ -253,7 +251,7 @@ impl Looks {
         }
     }
 
-    /// The desktop moves the list's window when it is dragged, or puts it elsewhere than it was sent. This finds it.
+    /// The desktop can put the list's window elsewhere than it was sent. This finds it.
     fn find_pane(&mut self, controls: &mut Controls) {
         if let Some(pane) = &mut self.pane {
             pane.place = pane.window.place();
@@ -319,7 +317,6 @@ impl Looks {
             if let Some(pane) = &mut self.pane {
                 pane.drawer.set_shape(&wanted.2);
                 pane.window.resize(layout.list.w, layout.list.h);
-                pane.window.drag_by(&handles(&layout));
             }
             if new_look || layout.bars != self.bars {
                 self.bars = layout.bars;
@@ -424,12 +421,6 @@ impl Looks {
                 // It only comes to rest after this.
                 controls.dock.has_moved(false);
             }
-            // An open popup can lie over the title bar. Then clicks there are for the popup, and not for the desktop.
-            let popup = controls.popup.is_some();
-            if popup != pane.popup {
-                pane.popup = popup;
-                pane.window.drag_by(&if popup { Vec::new() } else { handles(&controls.layout) });
-            }
             return;
         }
         // Where nobody could reach it, it would be lost.
@@ -453,9 +444,8 @@ impl Looks {
     fn open_pane(&self, window: &Window, controls: &Controls, scale: i32) -> Result<Pane, String> {
         let (place, layout) = (controls.dock.place, &controls.layout);
         let own = window.open_another(Role::List, "Rattleamp playlist", place, (layout.list.w, layout.list.h))?;
-        own.drag_by(&handles(layout));
         let drawer = Drawer::new(&own, &self.program, &self.art, controls, scale)?;
-        Ok(Pane { drawer, window: own, place, sent: Instant::now(), opened: Instant::now(), refused: None, popup: false })
+        Ok(Pane { drawer, window: own, place, sent: Instant::now(), opened: Instant::now(), refused: None })
     }
 
     pub fn draw(&mut self, window: &Window, scene: Scene, playlist: &Playlist, controls: &Controls, spectrum: &Spectrum) {
@@ -504,9 +494,4 @@ fn within(at: i32, size: i32, from: i32, room: i32) -> i32 {
 
 fn layout_of(scale: i32, shape: &DockShape) -> Layout {
     if scale > 0 { classic::layout(scale, shape) } else { look::layout(shape) }
-}
-
-/// Where the list's own window can be dragged by.
-fn handles(layout: &Layout) -> Vec<Rect> {
-    layout.handles.iter().map(|area| Rect { y: area.y - layout.list.y, ..*area }).collect()
 }

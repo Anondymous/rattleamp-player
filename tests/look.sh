@@ -74,7 +74,8 @@ desktop=$!
 trap 'kill $player $desktop $other $screen 2> /dev/null' EXIT
 other=
 # A window that opens while the desktop is still starting can wait for it forever.
-until xprop -root _NET_SUPPORTING_WM_CHECK | grep -q '#'; do sleep 0.1; done
+# It says who it is before it is ready, and what windows there are only after.
+until xprop -root _NET_CLIENT_LIST | grep -q 'window id'; do sleep 0.1; done
 start $files/tone.mp3
 waits "" Playing
 place() { xdotool getwindowgeometry --shell "$window" | grep -E '^[XY]=' | xargs; }

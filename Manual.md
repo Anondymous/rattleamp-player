@@ -77,7 +77,7 @@ The window has no Windows frame. Drag its title bar to move it.
 
 ## The playlist's window
 
-The playlist is docked under the player at first, and moves along with it. Drag it by its title bar and it comes off as a window of its own. Drop it with an edge within about half an inch of the player's bottom, left or right edge, and at least half of the shorter one along the other, and it docks there: it goes to the exact place by itself, and both windows get a golden edge for a moment. While it is being pulled off the player, it already does that before you let go, but not back under the player until it has been further away. Dragged later, it can only do so once you let go, as WSL doesn't tell of a drag before its end. At a side the tops are level. **PL** on the player hides the playlist and shows it again.
+The playlist is docked under the player at first, and moves along with it. Drag it by its title bar and it comes off as a window of its own. Drop it with an edge within about three eighths of an inch of the player's bottom, left or right edge, and at least half of the shorter one along the other, and it docks there: it goes to the exact place by itself, and both windows get a golden edge for a moment. It already does that before you let go. While it is being pulled off from under the player, it doesn't go back there until it has been further away. At a side the tops are level. **PL** on the player hides the playlist and shows it again.
 
 The dark corner at the bottom right makes the playlist taller, and wider while it is not under the player. It never gets taller than the screen. The two keys at its top right shrink it to a bar and hide it.
 

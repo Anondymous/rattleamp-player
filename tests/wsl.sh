@@ -58,12 +58,24 @@ drag $((x + 724 + 300)) $((y + 20)) $((x - 724 + 300 + 11)) $((y + 20 + 8)); is 
 drag $((x - 724 + 300)) $((y + 20)) $((x + 300 - 8)) $((y + 324 + 14)); waits dock '^dock under open$'; is $window $x $y 724 718 "docked under the player"
 [ -z "$(list_window)" ] || fail "docked, the list still has a window"
 # Pulled near an edge it jumps to its place before it is let go, and off again when it is pulled on. Nothing of that is needed exactly.
-drag_to $((x + 300)) $((y + 324)) $((x + 724 + 300 + 60)) $((y + 20 + 100)); find_list; is $list $((x + 724)) $y 724 414 "pulled near the right side"
+drag_to $((x + 300)) $((y + 324)) $((x + 724 + 300 + 50)) $((y + 20 + 100)); find_list; is $list $((x + 724)) $y 724 414 "pulled near the right side"
 xdotool mousemove $((x + 724 + 300 + 90)) $((y + 20 + 100)); is $list $((x + 724 + 90)) $((y + 100)) 724 414 "pulled on"
 xdotool mousemove $((x + 724 + 300 - 50)) $((y + 20 - 120)); is $list $((x + 724)) $y 724 414 "back at the right side"; xdotool mouseup 1; waits dock "^dock $((x + 724)),$y open"; sleep 0.4; is $list $((x + 724)) $y 724 414 "let go there"
 # Dropped as roughly, it docks too, and further away it doesn't.
 drag $((x + 724 + 300)) $((y + 20)) $((x + 724 + 300 + 85)) $((y + 20)); is $list $((x + 724 + 85)) $y 724 414 "dropped too far away"
-drag $((x + 724 + 300 + 85)) $((y + 20)) $((x + 300 - 200)) $((y + 324 + 65)); waits dock '^dock under open$'; is $window $x $y 724 718 "dropped roughly under the player"
+drag $((x + 724 + 300 + 85)) $((y + 20)) $((x + 300 - 200)) $((y + 324 + 50)); waits dock '^dock under open$'; is $window $x $y 724 718 "dropped roughly under the player"
+# However often it was docked before, it jumps to its place before it is let go, at 50 pixels from there and not yet at 60.
+from="$((x + 300)) $((y + 324))"
+for round in 1 2 3; do
+  drag_to $from $((x + 1500)) $((y + 500)); find_list
+  xdotool mousemove $((x + 1024 + 60)) $((y + 20 + 30)); is $list $((x + 724 + 60)) $((y + 30)) 724 414 "round $round, not yet at the right side"
+  xdotool mousemove $((x + 1024 + 50)) $((y + 20 + 30)); is $list $((x + 724)) $y 724 414 "round $round, held near the right side"
+  xdotool mouseup 1; waits dock "^dock $((x + 724)),$y open"; sleep 0.4
+  drag_to $((x + 1024)) $((y + 20)) $((x + 1500)) $((y + 500))
+  xdotool mousemove $((x + 300 + 30)) $((y + 324 + 60)); is $list $((x + 30)) $((y + 304 + 60)) 724 414 "round $round, not yet under the player"
+  xdotool mousemove $((x + 300 + 30)) $((y + 324 + 50)); is $list $x $((y + 304)) 724 414 "round $round, held near its place under the player"
+  xdotool mouseup 1; waits dock '^dock under open$'; is $window $x $y 724 718 "round $round, docked under the player"
+done
 # Larger by its corner, in both places.
 drag $((x + 712)) $((y + 706)) $((x + 712)) $((y + 706 + 38 * 3)); is $window $x $y 724 832 "made taller"; waits dock '^dock under open 724x528$'
 key ctrl+shift+d; find_list; waits dock "^dock $((x + 724)),$y open"; is $list $((x + 724)) $y 724 528 "undocked with a key"

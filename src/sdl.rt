@@ -478,7 +478,8 @@ impl Window {
         (x, y)
     }
 
-    /// Where the mouse is on the screen now, and whether its left button is down.
+    /// Where the mouse is on the screen now, and whether its left button is down. After it dragged one of our windows, this is
+    /// where it let go, until the next press.
     pub fn mouse(&self) -> ((i32, i32), bool) {
         let (mut x, mut y) = (0, 0);
         let down = match self.raw() {

@@ -39,8 +39,7 @@ impl Controls {
             let shape = &self.dock.shape;
             self.held = Held::Grip { from: self.on_screen_at(x, y), wider: shape.wider, taller: shape.taller, most: self.most_taller() };
         } else if self.layout.handles.iter().any(|area| area.contains(x, y)) {
-            // While it is apart, the desktop takes these clicks.
-            self.held = Held::Handle { from: self.on_screen_at(x, y), place: self.list_place(), free: false };
+            self.held = Held::Handle { from: self.on_screen_at(x, y), place: self.list_place(), free: self.dock.shape.apart };
         } else if let Some(row) = self.layout.row_at(x, y) {
             let add = x >= self.layout.add_from && playlist.songs().len() > 0;
             match self.song_on(row, playlist) {
@@ -107,7 +106,7 @@ impl Controls {
         }
     }
 
-    /// Pulls the list off or makes it larger, if the mouse holds it. Call this once each turn. It doesn't go by
+    /// Pulls the list off, moves it or makes it larger, if the mouse holds it. Call this once each turn. It doesn't go by
     /// events, as those count from the corner of a window that changes or moves meanwhile.
     pub fn follow_mouse(&mut self, playlist: &mut Playlist, window: &Window) {
         self.follow_outside(playlist, window);
@@ -129,9 +128,10 @@ impl Controls {
             _ => {}
         }
         if !down {
-            if let Held::Handle { free, .. } = self.held {
+            // If it still has its side, it wasn't pulled at all.
+            if let (Held::Handle { free, .. }, None) = (&self.held, self.dock.side) {
                 // A list that never got away goes back.
-                let joint = if free || !self.dock.shape.apart { self.dock.would_join } else { Some(Joint::Under) };
+                let joint = if *free || !self.dock.shape.apart { self.dock.would_join } else { Some(Joint::Under) };
                 self.dock.join(joint);
             }
             self.dock.has_moved(false);
@@ -142,6 +142,10 @@ impl Controls {
     /// The mouse holds the list, and has gone this far. The list was at `place` on the screen. Near one of the player's
     /// edges it jumps to where it would dock. Says whether it is `free`, now or before.
     pub fn pull(&mut self, by: (i32, i32), place: (i32, i32), free: bool) -> bool {
+        // Only a click so far.
+        if self.dock.side.is_some() && by == (0, 0) {
+            return free;
+        }
         if !self.dock.shape.apart && by.0.abs() <= PULL && by.1.abs() <= PULL {
             return free;
         }
@@ -159,12 +163,12 @@ impl Controls {
         free
     }
 
-    /// Whether the mouse holds the list, to pull it off or to make it larger.
+    /// Whether the mouse holds the list, to pull it off, to move it or to make it larger.
     pub fn holds_list(&self) -> bool {
         matches!(self.held, Held::Handle { .. } | Held::Grip { .. })
     }
 
-    /// Whether the list is being pulled off.
+    /// Whether the list is being pulled off or moved.
     pub fn is_pulling(&self) -> bool {
         matches!(self.held, Held::Handle { .. })
     }

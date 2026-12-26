@@ -38,9 +38,71 @@ void rattleamp_hints(void) {
     SDL_SetHint(SDL_HINT_FRAMEBUFFER_ACCELERATION, "0");
 }
 
+// The mouse while it drags one of our windows along. The X server gets its place wrong under WSL then: the desktop counts
+// from where it has just put the window, but tells the X server of that place only with its next picture. Until then the
+// mouse seems to be off by as far as the window went, and a window that follows it jumps back and forth. The window itself
+// hears of its new place at once. So this adds up that place and where in the window the mouse is.
+static struct {
+    // The window that was pressed last, unless the desktop took that press. The X server never uses 0.
+    Window window;
+    int corner_x, corner_y, x, y;
+    // Whether that button is still down, and whether the window has moved since then.
+    int held, moved;
+    // Whether we have asked for all news of the mouse.
+    int grabbed;
+} dragged;
+
+static void end_grab(Display *display) {
+    if (!dragged.grabbed) return;
+    XUngrabPointer(display, CurrentTime);
+    XFlush(display);
+    dragged.grabbed = 0;
+}
+
+// SDL shows this every event of the X server before it deals with it.
+static int listen(void *data, SDL_Event *event) {
+    (void)data;
+    if (event->type != SDL_SYSWMEVENT) return 1;
+    const SDL_SysWMmsg *message = event->syswm.msg;
+    if (message->subsystem != SDL_SYSWM_X11) return 0;
+    const XEvent *news = &message->msg.x11.event;
+    if (news->type == ButtonPress && news->xbutton.button == Button1) {
+        const XButtonEvent *press = &news->xbutton;
+        dragged.window = press->window;
+        dragged.corner_x = press->x_root - press->x;
+        dragged.corner_y = press->y_root - press->y;
+        dragged.x = press->x_root;
+        dragged.y = press->y_root;
+        dragged.held = 1;
+        dragged.moved = 0;
+    } else if (news->type == ConfigureNotify && news->xconfigure.send_event && news->xconfigure.window == dragged.window) {
+        // Only those that the desktop sends say where on the screen it is.
+        const XConfigureEvent *now = &news->xconfigure;
+        if (now->x != dragged.corner_x || now->y != dragged.corner_y) dragged.moved = 1;
+        dragged.corner_x = now->x;
+        dragged.corner_y = now->y;
+    } else if (news->type == MotionNotify && news->xmotion.window == dragged.window) {
+        dragged.x = dragged.corner_x + news->xmotion.x;
+        dragged.y = dragged.corner_y + news->xmotion.y;
+    } else if (news->type == ButtonRelease && news->xbutton.button == Button1) {
+        // Its place is only the last one again, but wrongly counted from where the window is now.
+        dragged.held = 0;
+        end_grab(news->xbutton.display);
+    }
+    // Nobody else needs these.
+    return 0;
+}
+
+// SDL forgets this whenever it starts, so it can't be in rattleamp_hints.
+static void start_listening(void) {
+    SDL_SetEventFilter(listen, NULL);
+    SDL_EventState(SDL_SYSWMEVENT, SDL_ENABLE);
+}
+
 // SDL takes text without its length. These get that too, as it comes with any text from Rattle, and leave it out.
 SDL_Window *rattleamp_window(const char *title, size_t length, int x, int y, int w, int h, Uint32 flags) {
     (void)length;
+    start_listening();
     return SDL_CreateWindow(title, x, y, w, h, flags);
 }
 
@@ -104,7 +166,8 @@ SDL_AudioDeviceID rattleamp_speakers(int rate, Uint16 samples) {
 }
 
 // Lets the desktop move a window when its title bar is dragged, the same way as for any other
-// window. Moving it from the program instead is very slow under WSL.
+// window. The program then hears nothing until it is let go, so this is not for the list, which docks while it is
+// dragged: the player moves that one.
 //
 // SDL only offers this through a function that it calls on each click. It has to be in C, because C
 // must never call into Rattle.
@@ -123,7 +186,11 @@ static SDL_HitTestResult hit(SDL_Window *window, const SDL_Point *place, void *d
     (void)window;
     const struct areas *areas = data;
     for (int i = 0; i < areas->count; i++) {
-        if (SDL_PointInRect(place, &areas->area[i])) return SDL_HITTEST_DRAGGABLE;
+        if (!SDL_PointInRect(place, &areas->area[i])) continue;
+        // The desktop drags this one, and not we.
+        dragged.window = 0;
+        dragged.held = dragged.moved = 0;
+        return SDL_HITTEST_DRAGGABLE;
     }
     return SDL_HITTEST_NORMAL;
 }
@@ -145,9 +212,9 @@ static void let_go(Display *display, Window window) {
     XFlush(display);
 }
 
-// Where the mouse is on the screen now, and whether its left button is down. While a button is held, SDL's
-// own answer can be old, and its events stop at the window's edge. So this asks the X server, and only SDL
-// if there is none.
+// Where the mouse is on the screen now, and whether its left button is down. After it has dragged one of our windows along,
+// this is where it let go, until the next press. While a button is held, SDL's own answer can be old, and its events stop at the
+// window's edge. So this asks the X server, and only SDL if there is none.
 int rattleamp_mouse(SDL_Window *window, int *x, int *y) {
     SDL_SysWMinfo info;
     SDL_VERSION(&info.version);
@@ -158,6 +225,17 @@ int rattleamp_mouse(SDL_Window *window, int *x, int *y) {
         unsigned buttons;
         if (XQueryPointer(display, info.info.x11.window, &root, &child, x, y, &inside_x, &inside_y, &buttons)) {
             int down = (buttons & Button1Mask) != 0;
+            // `dragged` has to be as new as that.
+            SDL_PumpEvents();
+            if (down && dragged.held && dragged.moved) {
+                // SDL ends the X server's own grab when it likes, and then nothing is heard of the mouse outside the window. So
+                // this asks again each time.
+                dragged.grabbed |= XGrabPointer(display, dragged.window, False, PointerMotionMask | ButtonReleaseMask,
+                                                GrabModeAsync, GrabModeAsync, None, None, CurrentTime) == GrabSuccess;
+            } else {
+                end_grab(display);
+            }
+            if (dragged.moved) *x = dragged.x, *y = dragged.y;
             if (!down && (SDL_GetMouseState(NULL, NULL) & SDL_BUTTON_LMASK)) let_go(display, info.info.x11.window);
             return down;
         }

@@ -34,9 +34,9 @@ const MOST_TALLER: i32 = 60;
 const MOST_WIDER: i32 = 150;
 /// While the list is docked under the player, it has to be pulled this far to come off, in pixels.
 pub const PULL: i32 = 24;
-/// The list docks where one of its edges is this near to the player's, about half an inch, if at least half of the shorter
+/// The list docks where one of its edges is this near to the player's, about three eighths of an inch, if at least half of the shorter
 /// edge is along the other. It then goes to the exact place by itself.
-const MAGNET: i32 = 72;
+const MAGNET: i32 = 54;
 /// So long both windows have a golden edge after they have joined, in milliseconds.
 const GLOW: u128 = 450;
 /// So long after the desktop told of a move, a window has come to rest if the mouse button is up, in milliseconds. The

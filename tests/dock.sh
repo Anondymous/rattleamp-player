@@ -17,7 +17,8 @@ key() { xdotool key --delay 40 "$@"; }
 openbox --sm-disable 2> /dev/null &
 desktop=$!
 trap 'kill $player $desktop $screen 2> /dev/null' EXIT
-until xprop -root _NET_SUPPORTING_WM_CHECK | grep -q '#'; do sleep 0.1; done
+# It says who it is before it is ready, and what windows there are only after.
+until xprop -root _NET_CLIENT_LIST | grep -q 'window id'; do sleep 0.1; done
 
 # at WINDOW: sets X, Y, WIDTH and HEIGHT.
 at() { eval "$(xdotool getwindowgeometry --shell "$1")"; }
@@ -77,7 +78,7 @@ xdotool mousemove --window "$list" 300 157 click --repeat 2 --delay 50 1; key Es
 becomes "$window" 500 110 "170 183 143" "the player's screen"
 becomes "$window" 300 296 "198 182 147" "the case under the player's keys"
 
-# The desktop moves it by its bar. Near its place it docks, and else it stays.
+# It moves by its bar. Near its place it docks, and else it stays.
 at "$list"; drag $((X + 200)) $((Y + 20)) $((x + 200)) $((y + 304 + 20 + 90)); sleep 0.8
 [ -n "$(list_window)" ] || fail "it docked from 90 pixels away"
 at "$list"; drag $((X + 200)) $((Y + 20)) $((x + 200 + 12)) $((y + 304 + 20 - 10))
@@ -146,7 +147,7 @@ at_list; drag $((X + 300)) $((Y + 20)) $((X + 300)) $((Y + 520)); sleep 0.8; at_
 xdotool windowmove --sync "$window" 900 300; sleep 0.8; lands $lx $ly 724 414 "on its own"
 drag $((lx + 300)) $((ly + 20)) $((900 - 724 + 300 - 10)) $((300 + 20 + 9)); lands $((900 - 724)) 300 724 414 "dropped near the left side"
 at_list; drag $((X + 712)) $((Y + 402)) $((X + 712 + 72)) $((Y + 402)); lands $((900 - 796)) 300 796 414 "wider at the left side"
-# An open popup gets the clicks on what it covers, and not the desktop.
+# An open popup gets the clicks on what it covers, and not the list's bar.
 at_list; drag $((X + 784)) $((Y + 402)) $((X + 712)) $((Y + 100)); waits dock ' open 724x262$'; at_list
 key ctrl+r; waits list '\|\*78 3 '
 xdotool mousemove $((X + 307)) $((Y + 228)) click 1; waits popup Sort; xdotool mousemove $((X + 307)) $((Y + 97)); waits popup 'Sort by title'

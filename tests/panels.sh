@@ -19,7 +19,8 @@ done
 openbox --sm-disable 2> /dev/null &
 desktop=$!
 trap 'kill $player $desktop $screen 2> /dev/null' EXIT
-until xprop -root _NET_SUPPORTING_WM_CHECK | grep -q '#'; do sleep 0.1; done
+# It says who it is before it is ready, and what windows there are only after.
+until xprop -root _NET_CLIENT_LIST | grep -q 'window id'; do sleep 0.1; done
 key() { xdotool key --delay 40 "$@"; }
 remove="136 680"
 # A click on the player's title bar, as long as a hand's: the desktop takes over while the button is down.

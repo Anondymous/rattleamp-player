@@ -91,8 +91,9 @@ enum Held {
     Scroll,
     /// A song in the list, to drag it and the others that are selected.
     Songs(Grab),
-    /// The list, to pull it off: where the mouse and the list were on the screen then. `free` once it has been out of
-    /// reach of the place under the player that it comes from. Until then nothing pulls it back while it is held.
+    /// The list, to pull it off or to move it: where the mouse and the list were on the screen then. `free` if it was off
+    /// already, or once it has been out of reach of the place under the player that it comes from. Until then nothing pulls
+    /// it back while it is held.
     Handle { from: (i32, i32), place: (i32, i32), free: bool },
     /// The popup, or the key that opens it. `opening` until the mouse has left that key.
     Popup { opening: bool },
@@ -344,10 +345,11 @@ impl Controls {
         }
     }
 
-    /// The title bar of the list was clicked, or else the player's. That closes the popup, as any click beside it does.
-    pub fn bar_was_clicked(&mut self, list: bool) {
+    /// The player's title bar was clicked. That closes the popup, as any click beside it does. The list's own title bar
+    /// comes to `press`.
+    pub fn bar_was_clicked(&mut self) {
         self.popup = None;
-        self.focus.clicked(list);
+        self.focus.clicked(false);
     }
 
     /// Opens the window for finding a song. If it is open already, what is typed goes there again.
