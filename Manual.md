@@ -2,7 +2,7 @@
 
 How to use Rattleamp. [README.md](README.md) says what it is and how to install it.
 
-The shortcut on the desktop opens `~/music` inside Linux, which is where `copy music.cmd` puts your songs. If you built Rattleamp yourself, `build/rattleamp "path/to/music"` opens a folder of MP3s, or a playlist. Double click a song to play it, and the rest of the folder follows. The eject key, a triangle over a line, goes to another folder inside the one that it was started with, never above it. Pressed again, it goes back to the songs. Up, Down and Enter work there too: Enter does what a click on that row does. Given one MP3 instead, it plays that.
+The shortcut on the desktop opens `~/music` inside Linux, which is where `copy music.cmd` puts your songs. On Linux, `~/rattleamp/rattleamp "path/to/music"` opens a folder of MP3s, or a playlist. Double click a song to play it, and the rest of the folder follows. The eject key, a triangle over a line, goes to another folder inside the one that it was started with, never above it. Pressed again, it goes back to the songs. Up, Down and Enter work there too: Enter does what a click on that row does. Given one MP3 instead, it plays that.
 
 The keys:
 

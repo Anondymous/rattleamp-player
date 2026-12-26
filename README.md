@@ -6,7 +6,7 @@
 |---|---|
 | ![The player and its playlist in Rattleamp's own look](docs/player.png) | ![The player and its playlist in a dark blue skin](docs/skinned.png) |
 
-Rattleamp plays folders of MP3s on Windows. It looks like it's from the late nineties, is drawn sharp for a 4K screen, and **supports classic `.wsz` skins**.
+Rattleamp plays folders of MP3s on Windows and Linux. It looks like it's from the late nineties, is drawn sharp for a 4K screen, and **supports classic `.wsz` skins**.
 
 The skin in the second picture was drawn for this page. No skins come with Rattleamp apart from a plain one that fills in what others lack.
 
@@ -74,7 +74,7 @@ flowchart LR
 
 - **The player** (`src/`, Rattle) is the windows, the playlist and all the logic. It never looks inside a music file.
 - **The decoder** (`decoder/`, C) turns an MP3 into plain sound. It is started anew for each song and locks itself down: it can only read that one file, send sound back, and exit. A damaged or hostile file should at worst spoil that song. Skins are read the same way.
-- **`Rattleamp.exe`** (`windows/`, C) plays the sound, because sound that takes WSL's own path can crackle. It starts the player in Linux and tells it 50 times a second what was heard. It opens no files and no network.
+- **`Rattleamp.exe`** (`windows/`, C) plays the sound, because sound that takes WSL's own path can crackle. It starts the player in Linux and tells it 50 times a second what was heard. It opens no files and no network. On a Linux PC it isn't needed: there, the player gives the sound to SDL, the library that also shows its windows.
 
 That is about 12,000 lines of Rattle and 2,000 lines of C, besides the libraries under [Credits](#credits).
 
@@ -101,6 +101,32 @@ You need a PC with an Intel or AMD processor, Windows 11 (or a Windows 10 that c
 To update, download the newer zip and run `install.cmd` again.
 
 **If no window shows,** Linux windows may be turned off: look for `guiApplications=false` in the file `.wslconfig` in your user folder. That setting is for the whole Ubuntu: while it is on, every program in it can also use the Windows clipboard and the microphone.
+
+## Install on Linux
+
+You need a PC with an Intel or AMD processor. These steps were tried on Ubuntu 24.04. Other versions need glibc 2.34 or newer, and haven't been tried.
+
+1. **Get SDL,** the library that shows the windows and plays the sound:
+
+   ```
+   sudo apt install libsdl2-2.0-0 libsdl2-ttf-2.0-0
+   ```
+
+   Outside Ubuntu and Debian, look for the packages of SDL2 and SDL2_ttf.
+2. **Get Rattleamp.** Download the newest `Rattleamp.zip` from this repo's **Releases**. Only `rattleamp.tar` in it is for Linux. In the folder where the zip is:
+
+   ```
+   unzip Rattleamp.zip rattleamp.tar
+   mkdir -p ~/rattleamp
+   tar -xf rattleamp.tar -C ~/rattleamp
+   ```
+3. **Start it** with a folder of MP3s:
+
+   ```
+   ~/rattleamp/rattleamp ~/Music
+   ```
+
+Skins go in the folder `~/skins`, and playlists that you save go in `~/playlists`. To update, do step 2 again. To remove it, delete `~/rattleamp`.
 
 ## Get the compiler
 
