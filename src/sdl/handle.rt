@@ -1,0 +1,17 @@
+//! What SDL gives out a pointer to. Rattle never looks inside one, and nothing can make one here, as `nothing` is
+//! private to this file: the only ones there are came from the function that makes that kind of thing, and go back to
+//! the function that ends it. A `&'static mut` is the thing itself, which can't be copied. A `&` is a loan of it.
+//!
+//! Rattle's proof check can't know where they come from. That is a promise, and it holds as long as this file has no
+//! function in it. Never add one.
+
+#[repr(C)]
+pub struct RawWindow { nothing: [u8; 0] }
+#[repr(C)]
+pub struct RawRenderer { nothing: [u8; 0] }
+#[repr(C)]
+pub struct RawTexture { nothing: [u8; 0] }
+#[repr(C)]
+pub struct RawSurface { nothing: [u8; 0] }
+#[repr(C)]
+pub struct RawFont { nothing: [u8; 0] }

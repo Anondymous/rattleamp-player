@@ -1,0 +1,431 @@
+//! How it looks: every color, size, font and position. Nothing here affects how it works.
+//! One unit is one pixel of the screen, so nothing is ever stretched.
+
+use crate::controls::Key;
+use crate::dock::{DockShape, Shown};
+use crate::finder::FinderKey;
+use crate::layout::{Layout, NOWHERE, ScrollBar, Slider, Stacks};
+use crate::menu::Stack;
+use crate::sdl::{Color, Rect};
+use crate::shapes::Point;
+
+const fn rgb(r: u8, g: u8, b: u8) -> Color {
+    Color { r, g, b, a: 255 }
+}
+
+/// A color between the two: 0 is `from`, and 1 is `to`.
+pub fn blend(from: Color, to: Color, part: f64) -> Color {
+    let mix = |from: u8, to: u8| (from as f64 + (to as f64 - from as f64) * part + 0.5) as u8;
+    rgb(mix(from.r, to.r), mix(from.g, to.g), mix(from.b, to.b))
+}
+
+pub const BOLD: &str = "BarlowSemiCondensed-Bold.ttf";
+pub const SEMI_BOLD: &str = "BarlowSemiCondensed-SemiBold.ttf";
+pub const MEDIUM: &str = "BarlowSemiCondensed-Medium.ttf";
+
+pub const WINDOW_WIDTH: i32 = 724;
+pub const WINDOW_HEIGHT: i32 = 718;
+/// Turn this on to get the frame and title bar that every other window has.
+pub const FRAME: bool = false;
+
+pub const INK: Color = rgb(51, 41, 29);
+pub const CASE: Color = rgb(198, 182, 147);
+pub const CASE_LIGHT: Color = rgb(246, 237, 214);
+pub const CASE_DARK: Color = rgb(143, 128, 97);
+pub const GROOVE: Color = rgb(125, 111, 82);
+pub const KEY: Color = rgb(211, 197, 164);
+pub const RED: Color = rgb(168, 68, 42);
+pub const RED_LIGHT: Color = rgb(217, 128, 95);
+pub const RED_DARK: Color = rgb(109, 38, 20);
+pub const PALE: Color = rgb(251, 241, 218);
+pub const CREAM: Color = rgb(236, 220, 182);
+pub const GOLD: Color = rgb(217, 165, 91);
+pub const BAD: Color = rgb(229, 138, 107);
+pub const UNLIT: Color = rgb(179, 163, 127);
+pub const SCREEN: Color = rgb(170, 183, 143);
+pub const SCREEN_SHADE: Color = rgb(127, 139, 104);
+pub const SCREEN_STRIPE: Color = rgb(155, 168, 129);
+pub const SCREEN_INK: Color = rgb(29, 40, 24);
+pub const LIST: Color = rgb(39, 31, 23);
+/// Behind the songs that are selected, and the line at their left.
+pub const SELECTED: Color = rgb(106, 78, 45);
+pub const SELECTED_EDGE: i32 = 4;
+/// The edge around two windows that have just joined.
+pub const GLOW: i32 = 6;
+/// The color behind selected text goes this far past its ends, and stays this far from the top and bottom of its line.
+pub const TYPED_AROUND: i32 = 3;
+pub const TYPED_IN: i32 = 6;
+/// Behind the songs that are in the queue.
+pub const QUEUED: Color = rgb(58, 62, 38);
+pub const LIST_SHADE: Color = rgb(18, 13, 8);
+
+pub const NAME_SIZE: i32 = 27;
+pub const TITLE_SIZE: i32 = 28;
+/// A long time gets the first of these in which it fits.
+pub const TIME_SIZES: [i32; 4] = [72, 60, 50, 42];
+pub const NOTE_SIZE: i32 = 20;
+pub const ROW_SIZE: i32 = 23;
+
+/// A line of text: its left or right end, its top, and its height. The text is centered in that
+/// height, and cut off if it is taller.
+#[derive(Clone, Copy)]
+pub struct Line { pub x: i32, pub y: i32, pub h: i32 }
+
+/// Where the mouse can reach what is below.
+pub fn layout(shape: &DockShape) -> Layout {
+    let list = ListPlaces::new(shape);
+    let mut keys = list.keys.clone();
+    let common = Layout {
+        player: Rect { x: 0, y: 0, w: WINDOW_WIDTH, h: list.area.y },
+        list: list.area,
+        title_bar: TITLE_BAR,
+        handles: list.handles.clone(),
+        grip: list.grip,
+        step: (LIST_WIDER, ROW_HEIGHT),
+        stacks: Stacks {
+            first: STACK_EVERY + STACK_GAP,
+            every: STACK_EVERY,
+            height: STACK_KEY_HEIGHT,
+            fly_apart: FLY_APART,
+            fly_width: FLY_WIDTH,
+            fly_row: FLY_ROW,
+        },
+        keys: Vec::new(),
+        clock: CLOCK,
+        seek: Slider { area: SEEK, from: SEEK_BAR.x, to: SEEK_BAR.x + SEEK_BAR.w, steps: SEEK_BAR.w },
+        volume: knob_slider(VOLUME),
+        balance: knob_slider(BALANCE),
+        row: list.row,
+        rows: list.rows,
+        add_from: list.length_x - ADD_IN,
+        scroll: if list.rows > 0 { Some(ScrollBar { area: list.scroll, knob: SCROLL_KNOB, steps: list.scroll.h - SCROLL_KNOB }) } else { None },
+        bars: BARS,
+        blocks: BLOCKS,
+        picture: PICTURE,
+        wave: WAVE_POINTS,
+        wave_steps: WAVE_STEPS,
+    };
+    if shape.mini {
+        keys.extend_from_slice(&MINI_KEYS);
+        Layout {
+            title_bar: MINI_TITLE_BAR, keys, clock: MINI_DISPLAY, seek: Slider::none(), volume: Slider::none(), balance: Slider::none(), bars: 0,
+            picture: NOWHERE, wave: 0, ..common
+        }
+    } else {
+        keys.extend_from_slice(&PLAYER_KEYS);
+        Layout { keys, ..common }
+    }
+}
+
+/// A slider with a knob, which stays inside the groove.
+const fn knob_slider(groove: Rect) -> Slider {
+    let from = groove.x + KNOB.w / 2;
+    let steps = groove.w - KNOB.w;
+    Slider { area: Rect { x: groove.x, y: groove.y + groove.h / 2 - KNOB.h / 2, w: groove.w, h: KNOB.h }, from, to: from + steps, steps }
+}
+
+/// Where everything in the list's part is. It can have any number of rows, and any width while it is apart.
+pub struct ListPlaces {
+    /// All of it. Empty while the list is closed.
+    pub area: Rect,
+    /// Its title bar.
+    pub bar: Rect,
+    pub panel: Rect,
+    /// The first row.
+    pub row: Rect,
+    pub rows: usize,
+    pub scroll: Rect,
+    /// The names' most width, and the right ends of the turn and the length.
+    pub name_width: i32,
+    pub turn_x: i32,
+    pub length_x: i32,
+    pub keys: Vec<(Key, Rect)>,
+    pub summary: Rect,
+    pub handles: Vec<Rect>,
+    /// Empty while there is none.
+    pub grip: Rect,
+}
+
+impl ListPlaces {
+    pub fn new(shape: &DockShape) -> ListPlaces {
+        let top = if shape.mini { MINI_HEIGHT } else { PLAYER_HEIGHT };
+        let w = WINDOW_WIDTH + if shape.apart { shape.wider * LIST_WIDER } else { 0 };
+        let open = shape.list == Shown::Open;
+        let bar = Rect { x: 0, y: top, w, h: if shape.list == Shown::Closed { 0 } else { LIST_BAR } };
+        let rows = if open { ROWS as i32 + shape.taller } else { 0 };
+        let rows = if rows < 0 { 0 } else { rows };
+        let panel = Rect { x: LIST_IN, y: top + LIST_BAR + LIST_BAR_GAP, w: w - LIST_IN - LIST_RIGHT, h: rows * ROW_HEIGHT + 2 * ROWS_IN };
+        let keys_y = panel.y + panel.h + LIST_GAP;
+        let bottom = if open { keys_y + LIST_KEY_HEIGHT + LIST_GAP } else { top + bar.h };
+
+        let mut keys = Vec::new();
+        let mut handles = Vec::new();
+        if shape.list != Shown::Closed {
+            keys.push((Key::ListClose, Rect { x: w + LIST_CLOSE.x, y: top + LIST_CLOSE.y, ..LIST_CLOSE }));
+            keys.push((Key::ListBar, Rect { x: w + LIST_SHRINK.x, y: top + LIST_SHRINK.y, ..LIST_SHRINK }));
+            handles.push(Rect { w: w + LIST_SHRINK.x - KEYS_APART / 2, ..bar });
+        }
+        let list_key = Rect { x: w + LIST_KEY.x, y: keys_y, ..LIST_KEY };
+        if open {
+            for (key, x, w) in LIST_KEYS {
+                keys.push((key, Rect { x, y: keys_y, w, h: LIST_KEY_HEIGHT }));
+            }
+            keys.push((Key::Stack(Stack::List), list_key));
+        }
+        let length_x = panel.x + panel.w - ROW_LENGTH_IN;
+        ListPlaces {
+            area: Rect { x: 0, y: top, w, h: bottom - top },
+            bar,
+            panel,
+            row: Rect { x: panel.x + ROW_IN, y: panel.y + ROWS_IN, w: panel.w - 2 * ROW_IN, h: ROW_HEIGHT },
+            rows: rows as usize,
+            scroll: Rect { x: w + SCROLL.x, w: SCROLL.w, ..panel },
+            name_width: length_x - ROW_LENGTH_ROOM - ROW_NAME_X,
+            turn_x: length_x - ROW_TURN_BEFORE,
+            length_x,
+            keys,
+            summary: Rect { x: SUMMARY_X, y: keys_y + SUMMARY_IN, w: list_key.x - KEYS_APART - SUMMARY_X, h: LIST_KEY_HEIGHT - 2 * SUMMARY_IN },
+            handles,
+            grip: if open { Rect { x: w - GRIP, y: bottom - GRIP, w: GRIP, h: GRIP } } else { NOWHERE },
+        }
+    }
+}
+
+pub const PLAYER_HEIGHT: i32 = 304;
+pub const TITLE_BAR: Rect = Rect { x: 48, y: 0, w: 560, h: 46 };
+/// The program's name goes in the middle.
+pub const NAME: Line = Line { x: 362, y: 8, h: 36 };
+/// Every small key is as large as this one.
+pub const SMALL_KEY: Rect = Rect { x: 12, y: 11, w: 30, h: 28 };
+pub const MENU: Rect = SMALL_KEY;
+pub const MINIMIZE: Rect = Rect { x: 614, ..SMALL_KEY };
+pub const MINI: Rect = Rect { x: 648, ..SMALL_KEY };
+pub const CLOSE: Rect = Rect { x: 682, ..SMALL_KEY };
+
+/// At the left: whether it plays, the time, and the bars or the wave.
+pub const DISPLAY: Rect = Rect { x: 16, y: 52, w: 258, h: 114 };
+pub const STATE: Rect = Rect { x: 26, y: 62, w: SIGN, h: SIGN };
+/// Ends at x.
+pub const TIME: Line = Line { x: 262, y: 42, h: 90 };
+pub const TIME_WIDTH: i32 = 204;
+pub const CLOCK: Rect = Rect { x: 56, y: 52, w: 218, h: 68 };
+
+/// The spectrum: its left end and bottom, and its bars, made of blocks.
+pub const BARS_LEFT: i32 = 28;
+pub const BARS_BOTTOM: i32 = 160;
+pub const BARS: usize = 17;
+pub const BAR_EVERY: i32 = 14;
+pub const BLOCKS: i32 = 6;
+pub const BLOCK_EVERY: i32 = 6;
+pub const BLOCK_WIDTH: i32 = 10;
+pub const BLOCK_HEIGHT: i32 = 4;
+
+/// Where the bars or the wave are.
+pub const PICTURE: Rect = Rect { x: 28, y: 124, w: 232, h: 36 };
+/// How far the wave's points are apart, and how thick its line is.
+pub const WAVE_EVERY: i32 = 4;
+pub const WAVE_POINTS: usize = 59;
+pub const WAVE_LINE: f64 = 3.0;
+/// How many heights a point can have. Much more than there are pixels, for a smooth line.
+pub const WAVE_STEPS: i32 = 265;
+
+/// At the right: the song, and what kind of sound it has.
+pub const SONG_DISPLAY: Rect = Rect { x: 288, y: 52, w: 418, h: 72 };
+pub const TITLE: Line = Line { x: 300, y: 54, h: 42 };
+pub const TITLE_WIDTH: i32 = 396;
+/// What comes between the end of a long title and its beginning.
+pub const TITLE_GAP: &str = "   ***   ";
+/// A long title moves on by one pixel each time so many milliseconds have passed.
+pub const TITLE_EVERY: u128 = 30;
+pub const KILOBITS: Line = Line { x: 300, y: 94, h: 26 };
+pub const KILOHERTZ: Line = Line { x: 392, ..KILOBITS };
+/// These end at x.
+pub const MONO: Line = Line { x: 628, ..KILOBITS };
+pub const STEREO: Line = Line { x: 696, ..KILOBITS };
+
+/// The grooves of the two sliders, and the knob in each.
+pub const VOLUME: Rect = Rect { x: 288, y: 146, w: 150, h: 10 };
+pub const BALANCE: Rect = Rect { x: 452, y: 146, w: 96, h: 10 };
+pub const KNOB: Rect = Rect { x: 0, y: 0, w: 24, h: 30 };
+pub const EVEN: Rect = Rect { x: 562, y: 135, w: 74, h: 32 };
+/// Shows the list, or hides it.
+pub const LIST_SWITCH: Rect = Rect { x: 644, y: 135, w: 64, h: 32 };
+
+pub const SEEK: Rect = Rect { x: 14, y: 176, w: 696, h: 44 };
+pub const SEEK_GROOVE: Rect = Rect { x: 14, y: 194, w: 696, h: 12 };
+/// Where the snake's body can reach. The tail is before it, and the head goes past its end.
+pub const SEEK_BAR: Rect = Rect { x: 44, y: 188, w: 606, h: 20 };
+
+pub const PREVIOUS: Rect = Rect { x: 16, y: 234, w: 54, h: 52 };
+pub const PLAY: Rect = Rect { x: 74, w: 68, ..PREVIOUS };
+pub const PAUSE: Rect = Rect { x: 146, ..PREVIOUS };
+pub const STOP: Rect = Rect { x: 204, ..PREVIOUS };
+pub const NEXT: Rect = Rect { x: 262, ..PREVIOUS };
+pub const FOLDER: Rect = Rect { x: 334, w: 60, ..PREVIOUS };
+pub const SHUFFLE: Rect = Rect { x: 416, y: 240, w: 138, h: 40 };
+pub const REPEAT: Rect = Rect { x: 562, w: 124, ..SHUFFLE };
+
+pub const PLAYER_KEYS: [(Key, Rect); 14] = [
+    (Key::Menu, MENU), (Key::Minimize, MINIMIZE), (Key::Mini, MINI), (Key::Close, CLOSE), (Key::Even, EVEN), (Key::ListSwitch, LIST_SWITCH),
+    (Key::Previous, PREVIOUS), (Key::PlayAgain, PLAY), (Key::Pause, PAUSE), (Key::Stop, STOP), (Key::Next, NEXT), (Key::Folder, FOLDER),
+    (Key::Shuffle, SHUFFLE), (Key::Repeat, REPEAT),
+];
+/// The lamp on a key that can be on or off: its size, and how far it is from the word.
+pub const LAMP: i32 = 10;
+pub const LAMP_GAP: i32 = 8;
+
+// The list. How high things are in it depends on how many rows it has: `ListPlaces` works that out.
+/// Its title bar, and what is between it and the list.
+pub const LIST_BAR: i32 = 46;
+pub const LIST_BAR_GAP: i32 = 6;
+/// The two keys in it. Their x counts from its right end.
+pub const LIST_CLOSE: Rect = Rect { x: -42, ..SMALL_KEY };
+pub const LIST_SHRINK: Rect = Rect { x: -76, ..SMALL_KEY };
+/// The words in it. While it is all there is, the time ends so far from its right end, and the song's name so far
+/// before that.
+pub const LIST_BAR_WORDS: Line = Line { x: 16, y: 3, h: 44 };
+pub const LIST_BAR_TIME_IN: i32 = 92;
+pub const LIST_BAR_TIME_ROOM: i32 = 90;
+/// How far the list's panel is from the left and the right of the window, and the rows from the panel's sides.
+pub const LIST_IN: i32 = 16;
+pub const LIST_RIGHT: i32 = 48;
+pub const ROW_IN: i32 = 8;
+/// How many rows there are at first.
+pub const ROWS: usize = 7;
+pub const ROW_HEIGHT: i32 = 38;
+/// What is left in the panel above the first row, and under the last.
+pub const ROWS_IN: i32 = 10;
+/// The line under the row for typing an answer.
+pub const TYPING_LINE: i32 = 2;
+pub const ROW_NAME_X: i32 = 36;
+/// The length ends so far from the panel's right edge, and takes so much room.
+pub const ROW_LENGTH_IN: i32 = 20;
+pub const ROW_LENGTH_ROOM: i32 = 110;
+/// A song's turn in the queue ends so far before the length does. It makes room for itself in the name.
+pub const ROW_TURN_BEFORE: i32 = 104;
+/// From so far before the length's right end on, a click on a folder's row adds it.
+pub const ADD_IN: i32 = 80;
+/// Such as "[12]". The word "[stop]" needs more room.
+pub const ROW_TURN_LETTERS: usize = 4;
+pub const ROW_STOP_ROOM: i32 = 66;
+pub const ROW_TURN_ROOM: i32 = 48;
+/// The bar at the right that scrolls the list. Its x counts from the window's right end.
+pub const SCROLL: Rect = Rect { x: -36, y: 0, w: 20, h: 0 };
+pub const SCROLL_KNOB: i32 = 72;
+
+/// The space above and under the keys that are under the list.
+pub const LIST_GAP: i32 = 14;
+pub const LIST_KEY_HEIGHT: i32 = 48;
+/// How far keys and what is beside them are apart.
+pub const KEYS_APART: i32 = 8;
+/// Each opens some more keys: where it starts, and how wide it is.
+pub const LIST_KEYS: [(Key, i32, i32); 4] = [
+    (Key::Stack(Stack::Add), 16, 70), (Key::Stack(Stack::Remove), 90, 92), (Key::Stack(Stack::Select), 186, 82), (Key::Stack(Stack::Misc), 272, 70),
+];
+/// The keys that these open: how far apart they are, and how much more the first is from the key that opens them.
+pub const STACK_EVERY: i32 = 43;
+pub const STACK_KEY_HEIGHT: i32 = 39;
+pub const STACK_GAP: i32 = 2;
+/// The list beside one of them.
+pub const FLY_APART: i32 = 6;
+pub const FLY_WIDTH: i32 = 340;
+pub const FLY_ROW: i32 = 40;
+/// How far the words in it are from its sides.
+pub const FLY_IN: i32 = 12;
+/// The last one is at the right. Its x counts from the window's right end.
+pub const LIST_KEY: Rect = Rect { x: -106, y: 0, w: 66, h: LIST_KEY_HEIGHT };
+/// The summary's display goes from here to that key, and is so much less high than the keys.
+pub const SUMMARY_X: i32 = 358;
+pub const SUMMARY_IN: i32 = 4;
+/// How far the words are from its sides.
+pub const SUMMARY_SIDE: i32 = 10;
+/// One step of making the list wider.
+pub const LIST_WIDER: i32 = 24;
+pub const GRIP: i32 = 28;
+/// The lines on the grip: how many, how far apart, how thick, and how far from the corner.
+pub const GRIP_LINES: i32 = 3;
+pub const GRIP_EVERY: i32 = 6;
+pub const GRIP_LINE: f64 = 2.0;
+pub const GRIP_IN: f64 = 9.0;
+
+// Mini mode: only a bar, with the time, the song and some keys.
+pub const MINI_HEIGHT: i32 = 64;
+/// It can be dragged by this part.
+pub const MINI_TITLE_BAR: Rect = Rect { x: 140, y: 0, w: 196, h: MINI_HEIGHT };
+pub const MINI_DISPLAY: Rect = Rect { x: 14, y: 12, w: 124, h: 40 };
+/// Ends at x.
+pub const MINI_TIME: Line = Line { x: 128, y: 13, h: 40 };
+pub const MINI_TITLE: Line = Line { x: 152, y: 12, h: 40 };
+pub const MINI_TITLE_WIDTH: i32 = 178;
+pub const MINI_LIST_SWITCH: Rect = Rect { x: 340, w: 62, ..MINI_KEY };
+pub const MINI_KEY: Rect = Rect { x: 414, y: 12, w: 44, h: 40 };
+pub const MINI_SMALL_KEY: Rect = Rect { x: 624, y: 18, w: 28, h: 28 };
+pub const MINI_KEYS: [(Key, Rect); 8] = [
+    (Key::ListSwitch, MINI_LIST_SWITCH),
+    (Key::Previous, MINI_KEY), (Key::Play, Rect { x: 462, ..MINI_KEY }), (Key::Stop, Rect { x: 510, ..MINI_KEY }),
+    (Key::Next, Rect { x: 558, ..MINI_KEY }), (Key::Minimize, MINI_SMALL_KEY), (Key::Mini, Rect { x: 656, ..MINI_SMALL_KEY }),
+    (Key::Close, Rect { x: 688, ..MINI_SMALL_KEY }),
+];
+
+// The window for finding a song.
+pub const FINDER_WIDTH: i32 = 724;
+pub const FINDER_HEIGHT: i32 = 692;
+/// How far down and to the right of the player's corner it opens.
+pub const FINDER_IN: i32 = 48;
+/// It can be dragged by this part.
+pub const FINDER_TITLE_BAR: Rect = Rect { x: 0, y: 0, w: 676, h: 46 };
+pub const FINDER_NAME: Line = Line { x: 362, y: 5, h: 40 };
+pub const FINDER_FOUND: Line = Line { x: 18, y: 48, h: 30 };
+/// What the last key did. Ends at x.
+pub const FINDER_NOTE: Line = Line { x: 706, ..FINDER_FOUND };
+pub const FINDER_TYPING: Rect = Rect { x: 16, y: 82, w: 692, h: 44 };
+pub const FINDER_TYPED: Line = Line { x: 36, y: 83, h: 44 };
+pub const FINDER_TEXT_IN: i32 = 20;
+pub const FINDER_ROWS: usize = 12;
+pub const FINDER_PANEL: Rect = Rect { x: 16, y: 140, w: 660, h: FINDER_ROWS as i32 * ROW_HEIGHT + 2 * ROWS_IN };
+pub const FINDER_ROW: Rect = Rect { x: FINDER_PANEL.x + ROW_IN, y: FINDER_PANEL.y + ROWS_IN, w: FINDER_PANEL.w - 2 * ROW_IN, h: ROW_HEIGHT };
+pub const FINDER_LENGTH_X: i32 = FINDER_PANEL.x + FINDER_PANEL.w - ROW_LENGTH_IN;
+pub const FINDER_TURN_X: i32 = FINDER_LENGTH_X - ROW_TURN_BEFORE;
+pub const FINDER_NAME_WIDTH: i32 = FINDER_LENGTH_X - ROW_LENGTH_ROOM - ROW_NAME_X;
+pub const FINDER_SCROLL: ScrollBar =
+    ScrollBar { area: Rect { x: 688, w: 20, ..FINDER_PANEL }, knob: SCROLL_KNOB, steps: FINDER_PANEL.h - SCROLL_KNOB };
+const FINDER_KEY: Rect = Rect { x: 18, y: 630, w: 150, h: LIST_KEY_HEIGHT };
+pub const FINDER_KEYS: [(FinderKey, Rect); 5] = [
+    (FinderKey::Queue, FINDER_KEY),
+    (FinderKey::MoveAfter, Rect { x: 178, w: 220, ..FINDER_KEY }),
+    (FinderKey::Jump, Rect { x: 408, w: 164, ..FINDER_KEY }),
+    (FinderKey::Close, Rect { x: 582, w: 124, ..FINDER_KEY }),
+    (FinderKey::Cross, CLOSE),
+];
+/// These letters do what the keys do, with Alt while something is being typed. They are underlined there.
+pub const FINDER_LETTERS: [(char, FinderKey); 4] =
+    [('q', FinderKey::Queue), ('m', FinderKey::MoveAfter), ('j', FinderKey::Jump), ('c', FinderKey::Close)];
+/// How far under the middle of the key that line is.
+pub const FINDER_UNDERLINE: i32 = 10;
+
+/// Keys of any size are made from a painted one of this size: its corners, and what is between them stretched.
+pub const KEY_FACE: i32 = 40;
+pub const KEY_CORNER: i32 = 10;
+
+// The signs on the keys. Each is a few closed shapes on a square of this size.
+pub const SIGN: i32 = 24;
+pub const PREVIOUS_SIGN: [&[Point]; 2] =
+    [&[(3.0, 5.0), (5.0, 5.0), (5.0, 19.0), (3.0, 19.0)], &[(20.0, 5.0), (20.0, 19.0), (9.0, 12.0)]];
+pub const PLAY_SIGN: [&[Point]; 1] = [&[(7.0, 5.0), (19.0, 12.0), (7.0, 19.0)]];
+pub const PAUSE_SIGN: [&[Point]; 2] =
+    [&[(6.0, 5.0), (9.0, 5.0), (9.0, 19.0), (6.0, 19.0)], &[(15.0, 5.0), (18.0, 5.0), (18.0, 19.0), (15.0, 19.0)]];
+pub const STOP_SIGN: [&[Point]; 1] = [&[(5.0, 5.0), (19.0, 5.0), (19.0, 19.0), (5.0, 19.0)]];
+pub const EJECT_SIGN: [&[Point]; 2] =
+    [&[(12.0, 5.0), (20.0, 14.0), (4.0, 14.0)], &[(4.0, 17.0), (20.0, 17.0), (20.0, 19.0), (4.0, 19.0)]];
+pub const NEXT_SIGN: [&[Point]; 2] =
+    [&[(19.0, 5.0), (21.0, 5.0), (21.0, 19.0), (19.0, 19.0)], &[(4.0, 5.0), (4.0, 19.0), (15.0, 12.0)]];
+
+// The signs on the small keys are lines, on a square of this size.
+pub const SMALL_SIGN: i32 = 16;
+pub const MINIMIZE_SIGN: [&[Point]; 1] = [&[(3.0, 8.0), (13.0, 8.0)]];
+pub const CLOSE_SIGN: [&[Point]; 2] = [&[(3.5, 3.5), (12.5, 12.5)], &[(12.5, 3.5), (3.5, 12.5)]];
+/// Three lines, for the menu.
+pub const MENU_SIGN: [&[Point]; 3] = [&[(3.0, 4.0), (13.0, 4.0)], &[(3.0, 8.0), (13.0, 8.0)], &[(3.0, 12.0), (13.0, 12.0)]];
+/// A bar, for shrinking the window to one, and a window, for going back.
+pub const MINI_SIGN: [&[Point]; 1] = [&[(2.5, 5.0), (13.5, 5.0), (13.5, 10.5), (2.5, 10.5), (2.5, 5.0)]];
+pub const WHOLE_SIGN: [&[Point]; 1] = [&[(3.0, 3.0), (13.0, 3.0), (13.0, 13.0), (3.0, 13.0), (3.0, 3.0)]];

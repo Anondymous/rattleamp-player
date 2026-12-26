@@ -1,0 +1,752 @@
+//! What the mouse and keys do, and what the list shows.
+
+mod files;
+mod focus;
+mod keys;
+mod mouse;
+mod place;
+mod popup;
+mod reorder;
+mod selection;
+
+use focus::Focus;
+use reorder::Grab;
+use selection::Selection;
+pub use popup::{Popup, Spot};
+
+use std::time::{Duration, Instant};
+
+use crate::ask::{Ask, Question};
+use crate::browser::{Browser, Purpose};
+use crate::classic;
+use crate::clicks::Clicks;
+use crate::dock::{Dock, Joint, Shown, steps};
+use crate::finder::{Finder, Then};
+use crate::info::Info;
+use crate::layout::Layout;
+use crate::lists::Lists;
+use crate::look;
+use crate::menu::{ACTIONS, Action, Stack};
+use crate::mix::{LOUDEST, ONE_SIDE};
+use crate::player::State;
+use crate::playlist::Playlist;
+use crate::scene::{balance_words, count_of};
+use crate::sdl::{Change, Event, Modifiers, Rect, Window};
+use crate::skins::Skins;
+use crate::songs::SongId;
+use crate::spectrum::Shape;
+
+/// How many rows one notch of the wheel moves the list.
+const WHEEL_ROWS: i32 = 3;
+/// How much it changes the volume.
+const WHEEL_VOLUME: i64 = 5;
+/// How long the volume shows after that.
+const VOLUME_SHOWS: Duration = Duration::from_millis(1200);
+
+/// On a slider, the balance snaps to the middle if it is nearer to it than this.
+const MIDDLE: i32 = 25;
+
+/// Everything to press in the window. No look has all of them.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Key {
+    Minimize, Close, Previous,
+    /// Plays, or pauses if it already plays.
+    Play,
+    /// Plays, or starts again if it already plays.
+    PlayAgain,
+    Pause, Stop, Next, Folder, Shuffle, Repeat,
+    /// Whether all songs are played about equally loud.
+    Even,
+    /// Shows the skins to choose from.
+    Skins,
+    /// Shows what can be done with the list.
+    Menu,
+    /// These are under the list. Each opens some more keys.
+    Stack(Stack),
+    /// Shrinks the window to a bar, and back.
+    Mini,
+    /// Shows the list, or hides it.
+    ListSwitch,
+    /// These two are on the list itself: they hide it, and shrink it to a bar and back.
+    ListClose, ListBar,
+    /// Makes a skin larger, and after the largest the smallest again.
+    Size,
+}
+
+/// What the list shows.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Showing { Songs, Folders, Skins, Menu, Playlists, Info }
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Sliding { Seek, Volume, Balance, Scroll }
+
+/// What the mouse button is holding.
+enum Held {
+    Nothing,
+    /// Where it is, and whether the mouse is still on it. Letting go elsewhere does nothing.
+    Key(Key, Rect, bool),
+    Seek(f64),
+    Volume,
+    Balance,
+    Scroll,
+    /// A song in the list, to drag it and the others that are selected.
+    Songs(Grab),
+    /// The list, to pull it off: where the mouse and the list were on the screen then. `free` once it has been out of
+    /// reach of the place under the player that it comes from. Until then nothing pulls it back while it is held.
+    Handle { from: (i32, i32), place: (i32, i32), free: bool },
+    /// The popup, or the key that opens it. `opening` until the mouse has left that key.
+    Popup { opening: bool },
+    /// The corner of the list: where the mouse was on the screen then, how much larger the list was, and how much
+    /// taller it can get.
+    Grip { from: (i32, i32), wider: i32, taller: i32, most: i32 },
+}
+
+pub struct Controls {
+    held: Held,
+    /// Whether the window should close.
+    pub closed: bool,
+    /// Whether the player was just minimized with its key.
+    pub minimized: bool,
+    /// The first row on screen.
+    top: usize,
+    pub showing: Showing,
+    pub browser: Browser,
+    pub skins: Skins,
+    /// How many pixels of the screen one pixel of a skin takes, across and down.
+    pub scale: i32,
+    pub layout: Layout,
+    /// A question, which takes the first row of the list.
+    asking: Option<Ask>,
+    /// The window for finding a song, while it is open.
+    pub finder: Option<Finder>,
+    pub lists: Lists,
+    pub info: Option<Info>,
+    pub popup: Option<Popup>,
+    pub dock: Dock,
+    /// Where the player's window is on the screen.
+    pub player_place: (i32, i32),
+    /// Whether the list should have scrolled while it had no rows.
+    unseen: bool,
+    /// The chosen row of the menu or the playlists.
+    pub chosen_row: usize,
+    /// What the last action did, until the next one. Shown under the list.
+    pub note: String,
+    clicks: Clicks,
+    focus: Focus,
+    selection: Selection,
+    /// Whether the mouse was outside the window that has its events, when it last moved.
+    mouse_is_outside: bool,
+    /// When the wheel or a key last changed the volume. The player says it for a moment.
+    volume_changed: Option<Instant>,
+    /// Whether the clock shows the time that is left.
+    pub time_left: bool,
+    /// What the spectrum shows.
+    pub shape: Shape,
+    /// The key that opens or closes something to type in can also type its letter. Until the next key, text is dropped.
+    ignore_text: bool,
+    /// The song that was on when a left or right key went down. Holding it goes no further than that song.
+    arrow_song: Option<SongId>,
+    /// The song that was on when the list last followed it.
+    followed: Option<SongId>,
+    /// When that song came on.
+    pub since: Instant,
+    /// When it was paused, or else the last moment.
+    pub paused: Instant,
+}
+
+impl Controls {
+    pub fn new(browser: Browser, showing: Showing, skins: Skins, lists: Lists) -> Controls {
+        Controls {
+            held: Held::Nothing,
+            closed: false,
+            minimized: false,
+            top: 0,
+            showing,
+            browser,
+            skins,
+            scale: classic::SCALES[0],
+            layout: look::layout(&Dock::new().shape),
+            asking: None,
+            finder: None,
+            lists,
+            info: None,
+            popup: None,
+            dock: Dock::new(),
+            player_place: (0, 0),
+            unseen: false,
+            chosen_row: 0,
+            note: String::new(),
+            clicks: Clicks::new(),
+            focus: Focus::new(),
+            selection: Selection::new(),
+            mouse_is_outside: false,
+            volume_changed: None,
+            time_left: false,
+            shape: Shape::Bars,
+            ignore_text: false,
+            arrow_song: None,
+            followed: None,
+            since: Instant::now(),
+            paused: Instant::now(),
+        }
+    }
+
+    pub fn ask(&self) -> Option<&Ask> {
+        self.asking.as_ref()
+    }
+
+    /// How many rows there are for the list.
+    pub fn rows(&self) -> usize {
+        self.layout.rows.saturating_sub(self.rows_before())
+    }
+
+    /// For when the look or the windows have changed.
+    pub fn set_layout(&mut self, layout: Layout, playlist: &Playlist) {
+        let before = self.rows();
+        let important = match self.showing {
+            Showing::Songs => Some(playlist.current_place()),
+            Showing::Menu | Showing::Playlists | Showing::Folders => Some(self.chosen_row),
+            Showing::Skins => Some(self.skins.chosen()),
+            Showing::Info => None,
+        };
+        let was_there = important.is_some_and(|row| row >= self.top && row < self.top + before);
+        self.layout = layout;
+        // Pulling the list off or making it larger changes the layout too, and goes on.
+        if !self.holds_list() {
+            self.held = Held::Nothing;
+        }
+        self.popup = None;
+        if self.rows() == before {
+            return;
+        }
+        self.scroll(self.top as i64, playlist);
+        if let Some(row) = important {
+            // What was on screen stays there. Otherwise the list stays where it was scrolled to.
+            if was_there || self.unseen {
+                self.show(row, playlist);
+            }
+        }
+        self.unseen = self.unseen && self.rows() == 0;
+    }
+
+    pub fn top(&self) -> usize {
+        self.top
+    }
+
+    /// The slider to draw as held.
+    pub fn sliding(&self) -> Option<Sliding> {
+        match self.held {
+            Held::Seek(_) => Some(Sliding::Seek),
+            Held::Volume => Some(Sliding::Volume),
+            Held::Balance => Some(Sliding::Balance),
+            Held::Scroll => Some(Sliding::Scroll),
+            _ => None,
+        }
+    }
+
+    /// Whether to say how loud it is.
+    pub fn volume_shows(&self) -> bool {
+        self.sliding() == Some(Sliding::Volume) || self.volume_changed.is_some_and(|at| at.elapsed() < VOLUME_SHOWS)
+    }
+
+    /// The key to draw as pressed.
+    pub fn pressed(&self) -> Option<Key> {
+        match self.held {
+            Held::Key(key, _, true) => Some(key),
+            _ => self.popup.as_ref().map(|popup| Key::Stack(popup.stack)),
+        }
+    }
+
+    pub fn handle(&mut self, event: Event, playlist: &mut Playlist, window: &Window) {
+        match event {
+            Event::MouseDown(x, y, with) => {
+                self.note.clear();
+                self.focus.clicked(y >= self.layout.list.y);
+                if self.popup_pressed(x, y, playlist) {
+                    self.clicks.forget();
+                } else {
+                    self.press(x, y, with, playlist);
+                }
+            }
+            // `follow_mouse` looks after these.
+            Event::MouseMove(..) | Event::MouseUp(..) if self.holds_list() => {}
+            // The button was let go where nobody told us.
+            Event::MouseMove(x, y, false) => {
+                self.held = Held::Nothing;
+                self.popup_moved(x, y);
+            }
+            Event::MouseMove(x, y, _) => self.move_held(x, y, playlist),
+            Event::MouseUp(x, y) => {
+                if let Held::Popup { .. } = self.held {
+                    self.popup_released(x, y, playlist);
+                }
+                self.drop_songs(y, playlist);
+                self.release(playlist, window);
+            }
+            // These only close it.
+            Event::Wheel(_) | Event::RightDown(..) if self.popup.is_some() => self.popup = None,
+            Event::Wheel(notches) if !self.focus.wheel_is_for_list() || self.layout.rows == 0 => {
+                self.change_volume(notches as i64 * WHEEL_VOLUME, playlist);
+            }
+            Event::Wheel(notches) => {
+                self.focus.browsed();
+                self.scroll(self.top as i64 - (notches as i64 * WHEEL_ROWS as i64), playlist);
+            }
+            Event::RightDown(x, y) => {
+                if let Some(song) = self.layout.row_at(x, y).and_then(|row| self.song_on(row, playlist)) {
+                    playlist.queue_or_not(song);
+                }
+            }
+            // Which window has the keyboard says nothing under WSL. What is typed is for the one that was clicked last.
+            Event::KeyDown { .. } | Event::Text(_) if self.types_in_finder() => self.find(event, playlist),
+            Event::KeyDown { key, held, with } => {
+                if !held {
+                    self.ignore_text = false;
+                    self.note.clear();
+                }
+                self.key_down(key, held, with, playlist, window);
+            }
+            Event::Text(_) if self.ignore_text => {}
+            Event::Text(text) => {
+                if let Some(ask) = &mut self.asking {
+                    ask.add(&text);
+                }
+            }
+            Event::Quit => self.closed = true,
+            Event::Window(Change::Close) => self.closed = true,
+            Event::Window(_) | Event::Other => {}
+        }
+    }
+
+    /// For what happens in the window for finding a song, or is typed for it.
+    pub fn find(&mut self, event: Event, playlist: &mut Playlist) {
+        if let Event::MouseDown(..) | Event::RightDown(..) | Event::Window(Change::Grabbed) = &event {
+            self.focus.finder_used();
+            self.popup = None;
+        }
+        if let Some(finder) = &mut self.finder {
+            let then = finder.handle(event, playlist);
+            if then == Then::Stay {
+                return;
+            }
+            self.finder = None;
+            // The key that closed it can also have typed a letter.
+            self.ignore_text = true;
+            if let Then::Jumped(song) = then {
+                self.focus.jumped();
+                self.selection.start_at(song);
+                // The song is highlighted, so it has to be on screen, also if it was on already.
+                if self.dock.shape.list == Shown::Open {
+                    self.back_to_songs(playlist);
+                }
+                self.show(playlist.current_place(), playlist);
+            }
+        }
+    }
+
+    /// The title bar of the list was clicked, or else the player's. That closes the popup, as any click beside it does.
+    pub fn bar_was_clicked(&mut self, list: bool) {
+        self.popup = None;
+        self.focus.clicked(list);
+    }
+
+    /// Opens the window for finding a song. If it is open already, what is typed goes there again.
+    fn open_finder(&mut self, playlist: &Playlist) {
+        self.focus.finder_used();
+        match &mut self.finder {
+            Some(finder) => finder.ignore_letter(),
+            None => self.finder = Some(Finder::new(playlist)),
+        }
+    }
+
+    /// Whether what is typed goes to the window for finding a song.
+    pub fn types_in_finder(&self) -> bool {
+        self.finder.is_some() && self.focus.finder_types()
+    }
+
+    /// Whether the keyboard is to go to the list's window if it has its own: always, unless the player was clicked last.
+    pub fn list_gets_keys(&self) -> bool {
+        self.focus.wheel_is_for_list()
+    }
+
+    fn songs_show(&self) -> bool {
+        self.showing == Showing::Songs && self.dock.shape.list == Shown::Open
+    }
+
+    /// Louder by this much, or quieter if it is negative. It stays between silence and the loudest.
+    fn change_volume(&mut self, by: i64, playlist: &mut Playlist) {
+        let volume = playlist.volume() as i64 + by;
+        playlist.set_volume(if volume < 0 { 0 } else { volume as u32 });
+        self.volume_changed = Some(Instant::now());
+    }
+
+    fn set_volume(&mut self, x: i32, playlist: &mut Playlist) {
+        // Rounds to a whole step. The far left is silence.
+        let steps = self.layout.volume.steps as u32;
+        let step = (self.layout.volume.along(x) * steps as f64 + 0.5) as u32;
+        playlist.set_volume((step * LOUDEST + steps / 2) / steps);
+    }
+
+    fn set_balance(&mut self, x: i32, playlist: &mut Playlist) {
+        let slider = &self.layout.balance;
+        let balance = slider.nearest(slider.along(x)) * ONE_SIDE * 2 / slider.steps - ONE_SIDE;
+        playlist.set_balance(if balance.abs() < MIDDLE { 0 } else { balance });
+    }
+
+    fn push(&mut self, key: Key, playlist: &mut Playlist, window: &Window) {
+        if matches!(key, Key::Previous | Key::Next | Key::Play | Key::PlayAgain) {
+            self.focus.asked_for_song();
+        }
+        match key {
+            Key::Minimize => {
+                window.minimize();
+                self.minimized = true;
+            }
+            Key::Close => self.closed = true,
+            Key::Previous => playlist.previous(),
+            Key::Play => playlist.play_or_pause(),
+            Key::Stop => playlist.stop(),
+            Key::Next => playlist.next(),
+            Key::Shuffle => playlist.toggle_shuffle(),
+            Key::Repeat => playlist.toggle_repeat(),
+            Key::Even => self.act(Action::Even, playlist),
+            Key::PlayAgain => playlist.play_again(),
+            Key::Pause => playlist.pause_or_go_on(),
+            Key::Folder if self.showing == Showing::Folders && self.browser.purpose == Purpose::Play => {
+                self.show_list(Showing::Songs, playlist);
+            }
+            Key::Folder => self.act(Action::Browse(Purpose::Play), playlist),
+            Key::Skins if self.showing != Showing::Skins => {
+                self.skins.refresh();
+                self.show_list(Showing::Skins, playlist);
+            }
+            Key::Skins => self.show_list(Showing::Songs, playlist),
+            Key::Menu if self.showing != Showing::Menu => self.show_list(Showing::Menu, playlist),
+            Key::Menu => self.show_list(Showing::Songs, playlist),
+            Key::Mini => self.act(Action::Mini, playlist),
+            Key::ListSwitch | Key::ListClose => self.act(Action::ShowList, playlist),
+            Key::ListBar => self.act(Action::ListBar, playlist),
+            // `popup_pressed` looks after these.
+            Key::Stack(_) => {}
+            Key::Size if self.skins.skin().is_none() => {}
+            Key::Size => {
+                let mut next = 0;
+                for i in 0..classic::SCALES.len() {
+                    if classic::SCALES[i] == self.scale && i + 1 < classic::SCALES.len() {
+                        next = i + 1;
+                    }
+                }
+                self.scale = classic::SCALES[next];
+            }
+        }
+    }
+
+    /// For when the list's own window is closed from outside.
+    pub fn close_list(&mut self, playlist: &Playlist) {
+        self.put_away(Shown::Closed, playlist);
+    }
+
+    fn need_list(&mut self) {
+        self.dock.shape.list = Shown::Open;
+    }
+
+    /// Hides the list or shrinks it to a bar. That ends whatever it was showing besides the songs.
+    fn put_away(&mut self, how: Shown, playlist: &Playlist) {
+        self.back_to_songs(playlist);
+        self.dock.shape.list = how;
+    }
+
+    fn back_to_songs(&mut self, playlist: &Playlist) {
+        if self.showing != Showing::Songs || self.asking.is_some() {
+            self.show_list(Showing::Songs, playlist);
+        }
+    }
+
+    /// Changes what the list shows, and ends whatever was being typed.
+    fn show_list(&mut self, showing: Showing, playlist: &Playlist) {
+        self.asking = None;
+        self.info = None;
+        self.popup = None;
+        self.need_list();
+        self.showing = showing;
+        // Whatever this was opened from, there is now a list to scroll.
+        if showing != Showing::Songs {
+            self.focus.list_opened();
+        }
+        self.top = 0;
+        self.chosen_row = 0;
+        match showing {
+            Showing::Songs => self.show(playlist.current_place(), playlist),
+            Showing::Folders => self.chosen_row = self.browser.first_choice(),
+            Showing::Menu | Showing::Playlists | Showing::Info => {}
+            Showing::Skins => self.show(self.skins.chosen(), playlist),
+        }
+    }
+
+    fn choose_action(&mut self, row: usize, playlist: &mut Playlist) {
+        if let Some(entry) = ACTIONS.get(row) {
+            self.act(entry.action, playlist);
+        }
+    }
+
+    /// Everything that the menu offers. The songs show again, as that is where it happens.
+    fn act(&mut self, action: Action, playlist: &mut Playlist) {
+        if self.showing != Showing::Songs && !(action.leaves_list_alone() && self.showing != Showing::Menu) {
+            self.show_list(Showing::Songs, playlist);
+        }
+        let before = playlist.songs().len();
+        let selected = playlist.songs().list().iter().any(|song| song.selected);
+        match action {
+            Action::Remove | Action::Crop if !selected => self.note = String::from("Click a song to select it"),
+            Action::Remove => {
+                self.selection.remove_selected(playlist);
+                self.note = removed(before - playlist.songs().len());
+            }
+            Action::Queue if !selected => self.note = String::from("Click a song to select it"),
+            Action::Queue => {
+                if !playlist.queue_selected() {
+                    self.note = String::from("The queue is full");
+                }
+            }
+            Action::Crop => {
+                playlist.crop();
+                self.note = removed(before - playlist.songs().len());
+            }
+            Action::RemoveDoubles => {
+                playlist.remove_doubles();
+                self.note = match before - playlist.songs().len() {
+                    0 => String::from("No song is there twice"),
+                    count => removed(count),
+                };
+            }
+            // `follow` tells what came of it.
+            Action::RemoveMissing => {
+                playlist.remove_missing();
+                self.note = String::from("Looking for missing files");
+            }
+            Action::RemoveAll => playlist.remove_all(),
+            Action::SelectNone => playlist.select_all(false),
+            Action::Invert => playlist.invert_selected(),
+            Action::Browse(purpose) => {
+                self.browser.open(purpose);
+                self.show_list(Showing::Folders, playlist);
+            }
+            Action::Menu => self.show_list(Showing::Menu, playlist),
+            Action::SelectAll => {
+                playlist.select_all(true);
+                self.note = format!("{} selected", count_of(before));
+            }
+            Action::Sort(how) => {
+                playlist.sort(how);
+                self.show(playlist.current_place(), playlist);
+            }
+            Action::StopAfter => playlist.toggle_stop_after(),
+            Action::JumpTo if playlist.length().is_some() => self.start_asking(Question::Time, playlist),
+            Action::SavePlaylist if before > 0 => self.start_asking(Question::SaveAs, playlist),
+            Action::SavePlaylist => self.note = String::from("There are no songs to save"),
+            Action::OpenPlaylist => {
+                self.lists.refresh();
+                self.show_list(Showing::Playlists, playlist);
+            }
+            Action::Info => {
+                let mut selected = playlist.songs().list().iter().filter(|song| song.selected);
+                // The one that is selected, or else the one that is on.
+                let song = match (selected.next(), selected.next()) {
+                    (Some(song), None) => Some(song),
+                    _ => playlist.on_song(),
+                };
+                if let Some(song) = song {
+                    let info = Info::new(song);
+                    self.show_list(Showing::Info, playlist);
+                    self.info = Some(info);
+                }
+            }
+            Action::Balance(by) => {
+                playlist.set_balance(playlist.balance() + by);
+                self.note = balance_words(playlist.balance());
+            }
+            Action::Even => {
+                playlist.toggle_even();
+                self.note = String::from(if playlist.even() { "Even volume is on" } else { "Even volume is off" });
+            }
+            Action::Mini if !self.dock.shape.mini => {
+                self.dock.before_mini = self.dock.shape.list;
+                self.put_away(Shown::Closed, playlist);
+                self.dock.shape.mini = true;
+            }
+            // The list comes back as it was, whatever was done with it meanwhile.
+            Action::Mini => {
+                self.dock.shape.mini = false;
+                match self.dock.before_mini {
+                    Shown::Open => self.need_list(),
+                    how => self.put_away(how, playlist),
+                }
+            }
+            Action::ShowList if self.dock.shape.list == Shown::Closed => self.need_list(),
+            Action::ShowList => self.put_away(Shown::Closed, playlist),
+            Action::ListBar if self.dock.shape.list == Shown::Bar => self.need_list(),
+            Action::ListBar => self.put_away(Shown::Bar, playlist),
+            Action::Undock => {
+                self.need_list();
+                if self.dock.shape.apart { self.dock.join(Some(Joint::Under)); } else { self.undock(); }
+            }
+            Action::JumpTo if matches!(playlist.state(), State::Playing | State::Paused) => {
+                self.note = String::from("Its length isn't known yet");
+            }
+            Action::JumpTo => self.note = String::from("Play a song first"),
+        }
+        self.scroll(self.top as i64, playlist);
+    }
+
+    fn start_asking(&mut self, question: Question, playlist: &Playlist) {
+        self.need_list();
+        // That would get what is typed for the answer.
+        self.finder = None;
+        self.ignore_text = true;
+        self.asking = Some(Ask::new(question));
+        self.scroll(self.top as i64, playlist);
+    }
+
+    /// The look changes at once, and the list stays open to try others.
+    fn choose_skin(&mut self, row: usize, playlist: &Playlist) {
+        self.skins.choose(row);
+        self.show(self.skins.chosen(), playlist);
+    }
+
+    /// How many rows of the list panel come before the songs. A question takes the first.
+    fn rows_before(&self) -> usize {
+        if self.asking.is_some() { 1 } else { 0 }
+    }
+
+    /// The song on this row of the list panel, if there is one.
+    fn song_on(&self, row: usize, playlist: &Playlist) -> Option<SongId> {
+        let row = row.checked_sub(self.rows_before())?;
+        if self.showing != Showing::Songs {
+            return None;
+        }
+        playlist.songs().at(self.top + row).map(|song| song.id)
+    }
+
+    /// Does what a click on this row of the list panel does. `add` says whether it was at its right end.
+    fn choose(&mut self, row: usize, add: bool, playlist: &mut Playlist) {
+        match self.showing {
+            // `press_song` looks after these.
+            Showing::Songs => {}
+            Showing::Skins => self.choose_skin(self.top + row, playlist),
+            Showing::Menu => self.choose_action(self.top + row, playlist),
+            Showing::Playlists => self.choose_playlist(self.top + row, add, playlist),
+            Showing::Info => {}
+            Showing::Folders => self.choose_in_folder(self.top + row, add, playlist),
+        }
+    }
+
+    /// The places in the playlist of the songs on screen. The one that is on counts too.
+    pub fn on_screen(&self, playlist: &Playlist) -> Vec<usize> {
+        let mut places = vec![playlist.current_place()];
+        for row in 0..self.layout.rows {
+            if let Some(place) = self.song_on(row, playlist).and_then(|song| playlist.songs().place(song)) {
+                places.push(place);
+            }
+        }
+        if let Some(finder) = &self.finder {
+            places.extend(finder.on_screen().into_iter().filter_map(|song| playlist.songs().place(song)));
+        }
+        places
+    }
+
+    /// How many rows of the list there are, on screen or not.
+    fn count(&self, playlist: &Playlist) -> usize {
+        match self.showing {
+            Showing::Songs => playlist.songs().len(),
+            Showing::Folders => self.browser.count(),
+            Showing::Skins => self.skins.count(),
+            Showing::Menu => ACTIONS.len(),
+            Showing::Playlists => self.lists.files().len(),
+            // One more is about the sound.
+            Showing::Info => self.info.as_ref().map_or(0, |info| info.lines().len() + 1),
+        }
+    }
+
+    fn scroll(&mut self, top: i64, playlist: &Playlist) {
+        let last = self.count(playlist).saturating_sub(self.rows());
+        self.top = if top < 0 { 0 } else if top > last as i64 { last } else { top as usize };
+    }
+
+    /// Scrolls to where the mouse is on the scroll bar.
+    fn scroll_to(&mut self, y: i32, playlist: &Playlist) {
+        self.focus.browsed();
+        let part = match &self.layout.scroll {
+            Some(bar) => bar.along(y),
+            None => return,
+        };
+        let last = self.count(playlist).saturating_sub(self.rows());
+        self.scroll((part * last as f64 + 0.5) as i64, playlist);
+    }
+
+    /// How far down the list is scrolled, from 0 to 1.
+    pub fn scrolled(&self, playlist: &Playlist) -> f64 {
+        let (top, last) = (self.top, self.count(playlist).saturating_sub(self.rows()));
+        if last == 0 { 0.0 } else if top >= last { 1.0 } else { top as f64 / last as f64 }
+    }
+
+    /// Scrolls just enough to have this row on screen.
+    fn show(&mut self, row: usize, playlist: &Playlist) {
+        if self.rows() == 0 {
+            self.unseen = true;
+            return;
+        }
+        if row < self.top {
+            self.scroll(row as i64, playlist);
+        } else if row >= self.top + self.rows() {
+            self.scroll((row + 1 - self.rows()) as i64, playlist);
+        }
+    }
+
+    /// Call this once each turn, after the playlist may have moved on.
+    pub fn follow(&mut self, playlist: &mut Playlist) {
+        if let Some(count) = playlist.missing_removed() {
+            self.note = if count == 0 { String::from("No files are missing") } else { removed(count) };
+        }
+        if let Some(info) = &mut self.info {
+            info.pump();
+        }
+        if let Some(finder) = &mut self.finder {
+            finder.follow(playlist);
+        }
+        self.drag_songs(playlist);
+        // There may be fewer songs now, or more room for them.
+        self.scroll(self.top as i64, playlist);
+        if playlist.state() != State::Paused {
+            self.paused = Instant::now();
+        }
+        if playlist.on() != self.followed {
+            self.followed = playlist.on();
+            self.since = Instant::now();
+            // Letting go of the seek bar now would move around in the wrong song.
+            if let Held::Seek(_) = self.held {
+                self.held = Held::Nothing;
+            }
+            // The same for a time that is being typed.
+            if self.ask().is_some_and(|ask| ask.question == Question::Time) {
+                self.asking = None;
+            }
+            if self.showing == Showing::Songs && !self.focus.is_browsing() && !self.drags_songs() {
+                self.show(playlist.current_place(), playlist);
+            }
+        }
+    }
+
+    /// The moment to show: where the mouse is dragging to, or else where the song is.
+    pub fn seconds(&self, playlist: &Playlist) -> f64 {
+        match (&self.held, playlist.length()) {
+            (Held::Seek(part), Some(length)) => *part * length,
+            // Nothing follows, so it is as if it was stopped.
+            _ if playlist.state() == State::Ended => 0.0,
+            _ => playlist.seconds(),
+        }
+    }
+}
+
+fn removed(count: usize) -> String {
+    format!("Removed {}", count_of(count))
+}

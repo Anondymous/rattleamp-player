@@ -1,0 +1,167 @@
+//! The skins to choose from, and which one is on. Nothing is remembered: each start has our own look.
+
+use std::path::PathBuf;
+
+use crate::folder::{Item, files_ending, open_song};
+use crate::message::Message;
+use crate::problem::Problem;
+use crate::skin::{Sheet, Skin, read_skin, sheet};
+
+const OWN: &str = "Rattleamp's own look";
+const PLAIN: &str = "Plain";
+/// The rows before the skins from files: the two above.
+const FIRST: usize = 2;
+
+pub struct Skins {
+    /// Where the plain skin is, which fills in for what others lack.
+    plain_file: PathBuf,
+    plain: Option<Sheet>,
+    folder: PathBuf,
+    files: Vec<Item>,
+    /// The row of the look that was chosen last.
+    chosen: usize,
+    /// What is being read for it, and whether that is the plain skin.
+    loading: Option<(Message, bool)>,
+    skin: Option<Skin>,
+    /// Changes whenever `skin` does.
+    pub version: usize,
+    /// Whether the chosen one can't be used.
+    pub problem: Option<Problem>,
+}
+
+impl Skins {
+    /// `program` is the folder with the plain skin.
+    pub fn new(program: &str, folder: PathBuf) -> Skins {
+        let plain_file = PathBuf::from(program).as_path().join("plain.wsz");
+        Skins {
+            plain_file, plain: None, folder, files: Vec::new(), chosen: 0, loading: None, skin: None, version: 0, problem: None,
+        }
+    }
+
+    /// Looks again at which skins there are.
+    pub fn refresh(&mut self) {
+        let path = self.chosen_file().map(|file| file.path.clone());
+        self.files = files_ending(self.folder.as_path(), &["wsz", "zip"]);
+        if let Some(path) = path {
+            // The one that is on may be at another place now, or gone.
+            for i in 0..self.files.len() {
+                if self.files[i].path == path {
+                    self.chosen = FIRST + i;
+                    return;
+                }
+            }
+            self.choose(0);
+        }
+    }
+
+    /// Whether there are none from files.
+    pub fn only_ours(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    pub fn count(&self) -> usize {
+        FIRST + self.files.len()
+    }
+
+    pub fn name(&self, row: usize) -> &str {
+        match row {
+            0 => OWN,
+            1 => PLAIN,
+            _ => match self.files.get(row - FIRST) {
+                Some(file) => &file.name,
+                None => "",
+            },
+        }
+    }
+
+    pub fn chosen(&self) -> usize {
+        self.chosen
+    }
+
+    fn chosen_file(&self) -> Option<&Item> {
+        if self.chosen < FIRST { None } else { self.files.get(self.chosen - FIRST) }
+    }
+
+    /// The skin that is on. None is our own look.
+    pub fn skin(&self) -> Option<&Skin> {
+        self.skin.as_ref()
+    }
+
+    /// Changes the look to the one on this row, as soon as it has been read.
+    pub fn choose(&mut self, row: usize) {
+        if row >= self.count() {
+            return;
+        }
+        self.chosen = row;
+        self.problem = None;
+        self.loading = None;
+        if row == 0 {
+            self.put_on(None);
+        } else {
+            self.go_on();
+        }
+    }
+
+    /// Chooses the skin with this name. False if there is none.
+    pub fn choose_name(&mut self, name: &str) -> bool {
+        for row in 0..self.count() {
+            if self.name(row) == name {
+                self.choose(row);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Takes in what the helper has sent. Never waits.
+    pub fn pump(&mut self) {
+        let (done, was_plain) = match &mut self.loading {
+            Some((loading, is_plain)) => (loading.pump().map(sheet), *is_plain),
+            None => return,
+        };
+        match done {
+            None => {}
+            Some(Err(problem)) => {
+                self.loading = None;
+                self.problem = Some(problem);
+            }
+            Some(Ok(sheet)) => {
+                self.loading = None;
+                if was_plain {
+                    self.plain = Some(sheet);
+                    self.go_on();
+                } else if let Some(plain) = &self.plain {
+                    let skin = Skin::over(plain, &sheet);
+                    self.put_on(Some(skin));
+                }
+            }
+        }
+    }
+
+    /// Whether a skin is still being read.
+    pub fn loading(&self) -> bool {
+        self.loading.is_some()
+    }
+
+    /// Reads what is needed next for the chosen skin. The plain one always comes first.
+    fn go_on(&mut self) {
+        let need_plain = self.plain.is_none();
+        let path = match (need_plain, self.chosen_file()) {
+            (false, Some(file)) => file.path.clone(),
+            (false, None) => {
+                let skin = self.plain.as_ref().map(|plain| Skin::over(plain, plain));
+                return self.put_on(skin);
+            }
+            (true, _) => self.plain_file.clone(),
+        };
+        match open_song(path.as_path()).and_then(|file| read_skin(&file)) {
+            Ok(loading) => self.loading = Some((loading, need_plain)),
+            Err(problem) => self.problem = Some(problem),
+        }
+    }
+
+    fn put_on(&mut self, skin: Option<Skin>) {
+        self.skin = skin;
+        self.version += 1;
+    }
+}

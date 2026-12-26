@@ -1,0 +1,104 @@
+//! Dragging songs up and down in the list. All that are selected go along, and keep their distance to each other.
+
+use std::time::{Duration, Instant};
+
+use super::{Controls, Held};
+use crate::playlist::Playlist;
+use crate::songs::SongId;
+
+/// Above or below the list, the mouse scrolls it once in this time.
+const SCROLL_EVERY: Duration = Duration::from_millis(50);
+/// By a row, or more the further away the mouse is. This is the most.
+const MOST_ROWS: i32 = 5;
+/// A click can slip a little. The mouse has to go this part of a row before it drags.
+const SLIP: i32 = 3;
+
+/// The song that the mouse holds.
+pub struct Grab {
+    song: SongId,
+    /// How far down the mouse was then, and is now.
+    from: i32,
+    at: i32,
+    /// Whether it has dragged anything yet.
+    drags: bool,
+    /// The click was on a song that was selected already. If nothing is dragged, only that one is selected after it.
+    /// Doing so at once would leave nothing else to drag.
+    only_it: bool,
+    scrolled: Instant,
+}
+
+impl Grab {
+    pub fn new(song: SongId, y: i32, only_it: bool) -> Grab {
+        Grab { song, from: y, at: y, drags: false, only_it, scrolled: Instant::now() }
+    }
+
+    pub fn at(&self) -> i32 {
+        self.at
+    }
+
+    pub fn moved(&mut self, y: i32) {
+        self.at = y;
+    }
+}
+
+impl Controls {
+    /// Whether songs are being dragged now.
+    pub fn drags_songs(&self) -> bool {
+        matches!(&self.held, Held::Songs(grab) if grab.drags)
+    }
+
+    /// Moves the selected songs so that the one that the mouse holds is under it. Call this each turn, as the list also
+    /// scrolls while the mouse stays still.
+    pub fn drag_songs(&mut self, playlist: &mut Playlist) {
+        let (song, from, at, drags, scrolled) = match &self.held {
+            Held::Songs(grab) => (grab.song, grab.from, grab.at, grab.drags, grab.scrolled),
+            _ => return,
+        };
+        let selected = playlist.songs().get(song).is_some_and(|song| song.selected);
+        let (first, rows) = (self.layout.row, self.rows() as i32);
+        let place = match playlist.songs().place(song) {
+            Some(place) if selected && self.songs_show() && rows > 0 && first.h > 0 => place,
+            _ => {
+                self.held = Held::Nothing;
+                return;
+            }
+        };
+        let row = (at - first.y).div_euclid(first.h) - self.rows_before() as i32;
+        if !drags && ((at - from).abs() * SLIP < first.h || self.top as i64 + row as i64 == place as i64) {
+            return;
+        }
+        let beyond = if row < 0 { row.max(-MOST_ROWS) } else { (row + 1 - rows).max(0).min(MOST_ROWS) };
+        let scrolls = beyond != 0 && scrolled.elapsed() >= SCROLL_EVERY;
+        if scrolls {
+            self.scroll(self.top as i64 + beyond as i64, playlist);
+        }
+        if let Held::Songs(grab) = &mut self.held {
+            grab.drags = true;
+            if scrolls {
+                grab.scrolled = Instant::now();
+            }
+        }
+        self.clicks.forget();
+        let to = self.top as i64 + row.max(0).min(rows - 1) as i64;
+        if to != place as i64 {
+            playlist.shift_selected(to - place as i64);
+        }
+    }
+
+    /// The mouse let go of the song that it held.
+    pub fn drop_songs(&mut self, y: i32, playlist: &mut Playlist) {
+        if let Held::Songs(grab) = &mut self.held {
+            grab.moved(y);
+        }
+        self.drag_songs(playlist);
+        // What is left of `press_song`: a click on one of several selects only that one.
+        if let Held::Songs(grab) = &self.held {
+            if grab.drags {
+                self.focus.browsed();
+            }
+            if let (false, true, Some(place)) = (grab.drags, grab.only_it, playlist.songs().place(grab.song)) {
+                playlist.select_only(Some((place, place)));
+            }
+        }
+    }
+}

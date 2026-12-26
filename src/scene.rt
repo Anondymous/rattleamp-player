@@ -1,0 +1,395 @@
+//! Everything that is on screen, as words and numbers. It is only drawn again when it changes.
+
+use crate::ask::Entry;
+use crate::browser::{Purpose, Row};
+use crate::controls::{Controls, Key, Showing, Sliding, Spot};
+use crate::menu::{self, ACTIONS, Stack};
+use crate::mix::{LOUDEST, ONE_SIDE};
+use crate::player::State;
+use crate::playlist::Playlist;
+use crate::songs::Song;
+use crate::spectrum::{Shape, Spectrum};
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mark {
+    Plain,
+    /// The song that is on.
+    Current,
+    /// The one that Enter would take.
+    Chosen,
+    Damaged,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Sign { Playing, Paused, Stopped }
+
+#[derive(PartialEq)]
+pub struct Line {
+    pub number: String,
+    pub name: String,
+    /// The song's turn in the queue, or that the music stops after it.
+    pub note: Option<String>,
+    pub queued: bool,
+    pub selected: bool,
+    pub length: String,
+    pub mark: Mark,
+}
+
+/// What is on screen, in parts, so that one of them can be drawn again without the other.
+#[derive(PartialEq)]
+pub struct Scene {
+    pub player: PlayerScene,
+    pub list: ListScene,
+    pub both: Both,
+    /// How long the song has been on, in milliseconds. A long title moves on by this.
+    pub since: u128,
+}
+
+/// What kind of sound a song has.
+#[derive(PartialEq)]
+pub struct Kind { pub kilobits: Option<u32>, pub kilohertz: u32, pub channels: u32 }
+
+/// What the player's part shows, which is everything but the list.
+#[derive(PartialEq)]
+pub struct PlayerScene {
+    pub place: String,
+    pub title: String,
+    /// The title with its number and length, or what else there is to say in its place.
+    pub headline: String,
+    /// Whether our own look moves that on if it is too long: while a song plays, and if it says what went wrong. In a skin
+    /// it always moves.
+    pub moves: bool,
+    /// None while it is stopped.
+    pub kind: Option<Kind>,
+    pub time: String,
+    /// The same as whole seconds, and whether they are the ones that are left.
+    pub clock: (u64, bool),
+    pub length: String,
+    /// How far the song is, in the steps of the look's slider.
+    pub seek_step: i32,
+    /// The height of each spectrum bar, in blocks.
+    pub bars: Vec<i32>,
+    /// Each point's distance from the top, in the steps of the look's wave.
+    pub wave: Vec<i32>,
+    pub shape: Shape,
+    pub volume_step: i32,
+    pub balance: i32,
+    pub balance_step: i32,
+    pub even: bool,
+}
+
+/// The keys that one of the keys under the list has opened.
+#[derive(PartialEq)]
+pub struct PopupScene {
+    pub stack: Stack,
+    pub over: Option<Spot>,
+    /// The item that has a list open beside it, and what is in that: names, and the keys for them.
+    pub fly: Option<(usize, Vec<(&'static str, String)>)>,
+}
+
+/// Something that is being typed, and whether all of it is selected.
+#[derive(PartialEq)]
+pub struct Typed { pub text: String, pub selected: bool }
+
+impl Typed {
+    pub fn now(entry: &Entry) -> Typed {
+        Typed { text: String::from(entry.text()), selected: entry.selected() }
+    }
+
+    /// With the mark for where the next letter goes, unless that replaces all of it.
+    pub fn with_mark(&self, mark: bool) -> String {
+        if mark && !self.selected { format!("{}|", self.text) } else { self.text.clone() }
+    }
+}
+
+/// What the list's part shows.
+#[derive(PartialEq)]
+pub struct ListScene {
+    /// What is being typed, and what to say while that is nothing. It takes the first row of the list.
+    pub typing: Option<(Typed, &'static str)>,
+    pub lines: Vec<Line>,
+    /// Shown under the lines.
+    pub message: String,
+    /// How far the list is scrolled, in the steps of the look's scroll bar.
+    pub scroll_step: i32,
+    pub popup: Option<PopupScene>,
+    pub summary: String,
+    /// The song that is on, for when the list is only a bar: its number and name, and its length.
+    pub song: String,
+    pub length: String,
+}
+
+/// What keys in either part can show.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Both {
+    pub pressed: Option<Key>,
+    pub sliding: Option<Sliding>,
+    pub state: Sign,
+    pub shuffle: bool,
+    pub repeat: bool,
+    /// Whether the player and the list have just joined, or would if the list was let go.
+    pub glows: bool,
+}
+
+pub fn clock(seconds: f64) -> String {
+    let seconds = seconds as u64;
+    if seconds < 3600 {
+        format!("{}:{:02}", seconds / 60, seconds % 60)
+    } else {
+        format!("{}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)
+    }
+}
+
+fn clock_or_none(seconds: Option<f64>) -> String {
+    match seconds {
+        Some(seconds) => clock(seconds),
+        None => String::from("-:--"),
+    }
+}
+
+/// "Balance: 30% left", for instance.
+pub fn balance_words(balance: i32) -> String {
+    match balance {
+        0 => String::from("Balance: middle"),
+        _ if balance < 0 => format!("Balance: {}% left", -balance),
+        _ => format!("Balance: {}% right", balance),
+    }
+}
+
+/// "1 song" or "7 songs".
+pub fn count_of(count: usize) -> String {
+    if count == 1 { String::from("1 song") } else { format!("{} songs", count) }
+}
+
+pub fn line(place: usize, song: &Song, playlist: &Playlist, chosen: bool) -> Line {
+    let current = playlist.on() == Some(song.id);
+    let turn = playlist.turn(song.id).map(|turn| format!("[{}]", turn));
+    let queued = turn.is_some();
+    Line {
+        number: format!("{}", place + 1),
+        name: song.full_name(),
+        note: if current && playlist.stops_after() { Some(String::from("[stop]")) } else { turn },
+        queued,
+        selected: song.selected,
+        length: if song.damaged { String::from("Damaged") } else { clock_or_none(song.length) },
+        mark: if chosen {
+            Mark::Chosen
+        } else if current {
+            Mark::Current
+        } else if song.damaged {
+            Mark::Damaged
+        } else {
+            Mark::Plain
+        },
+    }
+}
+
+/// A row that is not a song.
+fn plain(name: String, length: &str, chosen: bool) -> Line {
+    let mark = if chosen { Mark::Chosen } else { Mark::Plain };
+    Line { number: String::new(), name, note: None, queued: false, selected: false, length: String::from(length), mark }
+}
+
+impl Scene {
+    pub fn now(playlist: &Playlist, controls: &Controls, spectrum: &Spectrum) -> Scene {
+        let count = playlist.songs().len();
+        let state = playlist.state();
+        let length = playlist.length();
+        let seconds = controls.seconds(playlist);
+        let mut player = PlayerScene {
+            place: String::new(),
+            title: String::from("Nothing loaded"),
+            headline: String::new(),
+            moves: matches!(state, State::Playing | State::Failed(_)),
+            kind: None,
+            time: clock(seconds),
+            clock: (seconds as u64, false),
+            length: String::from("-:--"),
+            seek_step: 0,
+            bars: spectrum.heights.clone(),
+            wave: spectrum.wave.clone(),
+            shape: controls.shape,
+            volume_step: controls.layout.volume.nearest(playlist.volume() as f64 / LOUDEST as f64),
+            balance: playlist.balance(),
+            balance_step: controls.layout.balance.nearest((playlist.balance() + ONE_SIDE) as f64 / (ONE_SIDE * 2) as f64),
+            even: playlist.even(),
+        };
+        // One that was taken out of the list has no number.
+        let number = playlist.on_place().map(|place| format!("{}", place + 1));
+        if let Some(song) = playlist.on_song() {
+            player.place = format!("{} of {}", number.as_deref().unwrap_or("-"), count);
+            player.title = song.name.clone();
+            // A song that has only just started has no index yet, but the list may know its length.
+            let whole = if length.is_some() { length } else { song.length };
+            player.length = clock_or_none(whole);
+            if let (true, Some(whole)) = (controls.time_left, whole) {
+                let left = if seconds < whole { whole - seconds } else { 0.0 };
+                player.time = format!("-{}", clock(left));
+                player.clock = (left as u64, true);
+            }
+        }
+        if let Some(whole) = length {
+            player.seek_step = controls.layout.seek.step(if seconds < whole { seconds / whole } else { 1.0 });
+        }
+        let both = Both {
+            pressed: controls.pressed(),
+            sliding: controls.sliding(),
+            state: match &state {
+                State::Playing => Sign::Playing,
+                State::Paused => Sign::Paused,
+                _ => Sign::Stopped,
+            },
+            shuffle: playlist.shuffle(),
+            repeat: playlist.repeat(),
+            glows: controls.dock.glows(),
+        };
+        player.headline = match &state {
+            // The volume still shows for a moment after it changed. What is being held now goes first.
+            _ if both.sliding == Some(Sliding::Balance) => balance_words(player.balance),
+            _ if controls.volume_shows() => format!("Volume: {}%", playlist.volume()),
+            State::Failed(problem) => String::from(problem.words()),
+            _ => match number {
+                Some(number) => format!("{}. {} ({})", number, player.title, player.length),
+                None if playlist.on().is_some() => format!("{} ({})", player.title, player.length),
+                None => player.title.clone(),
+            },
+        };
+        if let (true, Some(format)) = (both.state != Sign::Stopped, playlist.format()) {
+            player.kind = Some(Kind { kilobits: playlist.kilobits(), kilohertz: format.rate / 1000, channels: format.channels });
+        }
+        let mut list = ListScene::now(playlist, controls);
+        list.length = player.length.clone();
+        Scene { player, list, both, since: controls.since.elapsed().as_millis() }
+    }
+}
+
+impl ListScene {
+    fn now(playlist: &Playlist, controls: &Controls) -> ListScene {
+        let mut scene = ListScene {
+            typing: None,
+            lines: Vec::new(),
+            message: String::new(),
+            scroll_step: controls.layout.scroll.map_or(0, |bar| (controls.scrolled(playlist) * bar.steps as f64) as i32),
+            popup: controls.popup.as_ref().map(|popup| PopupScene {
+                stack: popup.stack,
+                over: popup.over,
+                fly: popup.fly.map(|item| (item, popup.stack.flyout(item).iter().map(|action| menu::words(*action)).collect())),
+            }),
+            summary: String::new(),
+            song: match (playlist.on_song(), playlist.on_place()) {
+                (Some(song), Some(place)) => format!("{}. {}", place + 1, song.name),
+                (Some(song), None) => song.name.clone(),
+                (None, _) => String::from("No songs"),
+            },
+            length: String::new(),
+        };
+        match controls.showing {
+            Showing::Folders => scene.list_folders(playlist, controls),
+            Showing::Skins => scene.list_skins(controls),
+            Showing::Menu => scene.list_actions(controls),
+            Showing::Playlists => scene.list_playlists(playlist, controls),
+            Showing::Info => scene.list_info(playlist, controls),
+            Showing::Songs => scene.list_songs(playlist, controls),
+        }
+        if !controls.note.is_empty() {
+            scene.summary = controls.note.clone();
+        }
+        scene
+    }
+
+    fn list_songs(&mut self, playlist: &Playlist, controls: &Controls) {
+        let songs = playlist.songs();
+        if let Some(ask) = controls.ask() {
+            self.typing = Some((Typed::now(&ask.answer), ask.hint()));
+        }
+        for place in controls.top()..controls.top() + controls.rows() {
+            if let Some(song) = songs.at(place) {
+                self.lines.push(line(place, song, playlist, false));
+            }
+        }
+        if songs.len() == 0 {
+            self.message = String::from("Open a folder of MP3s to start.");
+        }
+        self.summary = if playlist.all { count_of(songs.len()) } else { format!("First {}", count_of(songs.len())) };
+        if let (true, Some(total)) = (songs.len() > 0, playlist.total()) {
+            self.summary = format!("{}, {}", self.summary, clock(total));
+        }
+    }
+
+    fn list_actions(&mut self, controls: &Controls) {
+        for row in controls.top()..controls.top() + controls.rows() {
+            if let Some(entry) = ACTIONS.get(row) {
+                self.lines.push(plain(String::from(entry.name), &entry.keys(), row == controls.chosen_row));
+            }
+        }
+        self.summary = String::from("What to do");
+    }
+
+    fn list_playlists(&mut self, playlist: &Playlist, controls: &Controls) {
+        let files = controls.lists.files();
+        let add = if playlist.songs().len() > 0 { "+ Add" } else { "" };
+        for row in controls.top()..controls.top() + controls.rows() {
+            if let Some(file) = files.get(row) {
+                self.lines.push(plain(file.name.clone(), add, row == controls.chosen_row));
+            }
+        }
+        if files.is_empty() {
+            self.message = String::from("There are none in the folder \"playlists\" yet.");
+        }
+        self.summary = String::from("Playlists");
+    }
+
+    fn list_info(&mut self, playlist: &Playlist, controls: &Controls) {
+        if let Some(info) = &controls.info {
+            let mut lines = info.lines();
+            lines.push(playlist.sound_words());
+            for line in lines.into_iter().skip(controls.top()).take(controls.rows()) {
+                self.lines.push(plain(line, "", false));
+            }
+        }
+        self.summary = String::from("About this song");
+    }
+
+    fn list_skins(&mut self, controls: &Controls) {
+        let skins = &controls.skins;
+        for row in controls.top()..controls.top() + controls.rows() {
+            if row < skins.count() {
+                let chosen = row == skins.chosen();
+                let failed = chosen && skins.problem.is_some();
+                self.lines.push(plain(String::from(skins.name(row)), if failed { "Can't be used" } else { "" }, chosen));
+            }
+        }
+        if skins.only_ours() {
+            self.message = String::from("Winamp skins (.wsz) go in the folder \"skins\".");
+        }
+        self.summary = String::from("Skins");
+    }
+
+    fn list_folders(&mut self, playlist: &Playlist, controls: &Controls) {
+        for at in controls.top()..controls.top() + controls.rows() {
+            // A click there adds the songs to the list. With an empty list, that is no different.
+            let adding = controls.browser.purpose != Purpose::Play;
+            let add = if playlist.songs().len() > 0 || adding { "+ Add" } else { "" };
+            let verb = if adding { "Add" } else { "Play" };
+            let (number, name, end) = match controls.browser.row(at) {
+                Some(Row::Up) => (">", String::from("Up one folder"), ""),
+                Some(Row::PlayAll(count)) => (">", format!("{} the {} here", verb, count_of(count)), add),
+                Some(Row::PlayInside(None)) => (">", format!("{} everything, with the folders inside", verb), add),
+                Some(Row::PlayInside(Some(problem))) => (">", String::from(problem), ""),
+                Some(Row::Folder(item)) => ("", item.name.clone(), ""),
+                Some(Row::Song(item)) => ("", item.name.clone(), "+ Add"),
+                None => break,
+            };
+            self.lines.push(Line { number: String::from(number), ..plain(name, end, at == controls.chosen_row) });
+        }
+        match controls.browser.here() {
+            Ok(folder) => {
+                self.summary = folder.name.clone();
+                if folder.songs.is_empty() && folder.folders.is_empty() {
+                    self.message = String::from("There is no music here.");
+                }
+            }
+            Err(problem) => self.message = problem.clone(),
+        }
+    }
+}

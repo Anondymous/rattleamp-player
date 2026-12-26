@@ -1,0 +1,72 @@
+//! Lines of text, drawn smoothly in our own fonts. Each is kept as a picture for a while.
+
+use crate::look::Line;
+use crate::sdl::{Color, Font, Picture, Window};
+
+/// How many texts to keep: more than are ever on screen at once, which depends on the rows of the list.
+const KEPT: usize = 96;
+const KEPT_FOR_ROW: usize = 4;
+const KEPT_BESIDES: usize = 32;
+
+#[derive(Clone, Copy)]
+pub enum Side { Left, Middle, Right }
+
+/// `font` is a place in the list of fonts.
+struct Written { font: usize, color: Color, text: String, picture: Picture }
+
+pub struct Texts { fonts: Vec<Font>, written: Vec<Written>, kept: usize }
+
+impl Texts {
+    pub fn new(fonts: Vec<Font>) -> Texts {
+        Texts { fonts, written: Vec::new(), kept: KEPT }
+    }
+
+    pub fn keep_for(&mut self, rows: usize) {
+        let wanted = rows * KEPT_FOR_ROW + KEPT_BESIDES;
+        self.kept = if wanted > KEPT { wanted } else { KEPT };
+        while self.written.len() > self.kept {
+            self.written.remove(0);
+        }
+    }
+
+    /// The text, or as much of its start as fits in this width, with "…" after it.
+    pub fn fit(&self, font: usize, text: &str, width: i32) -> String {
+        self.fonts[font].fit(text, width)
+    }
+
+    /// The end of the text that fits in this width.
+    pub fn fit_end(&self, font: usize, text: &str, width: i32) -> String {
+        let mut shown = String::from(text);
+        while self.fit(font, &shown, width) != shown {
+            shown.remove(0);
+        }
+        shown
+    }
+
+    pub fn draw(&mut self, window: &Window, font: usize, color: Color, side: Side, line: Line, text: &str) {
+        if let Some(picture) = self.picture(window, font, color, text) {
+            let x = match side {
+                Side::Left => line.x,
+                Side::Middle => line.x - picture.w / 2,
+                Side::Right => line.x - picture.w,
+            };
+            window.stamp(picture, x, line.y, line.h);
+        }
+    }
+
+    /// There is none if there is nothing to draw.
+    pub fn picture(&mut self, window: &Window, font: usize, color: Color, text: &str) -> Option<&Picture> {
+        for i in 0..self.written.len() {
+            let one = &self.written[i];
+            if one.font == font && one.color == color && one.text.as_str() == text {
+                return Some(&self.written[i].picture);
+            }
+        }
+        let picture = window.write(&self.fonts[font], text, color)?;
+        if self.written.len() == self.kept {
+            self.written.remove(0);
+        }
+        self.written.push(Written { font, color, text: String::from(text), picture });
+        Some(&self.written[self.written.len() - 1].picture)
+    }
+}

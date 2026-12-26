@@ -1,0 +1,15 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, Some, [], length, refl, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌∷◌, ◌≡◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from native.List use get_elem?, lengths
+from native.Nat use mul-mod_left
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back
+
+-- The last byte of text with a zero put after it is that zero.
+pub ends_in_zero : (text : List ℕ) → get_elem? (text ++ [ 0 ]) (length (text ++ [ 0 ]) - 1) ≡ Some 0
+ends_in_zero text = grind (lengths, at_back text [ 0 ] (length text) 0 omega)
+
+pub ruleset default_tactic = (auto, ends_in_zero, mul-mod_left)

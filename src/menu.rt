@@ -1,0 +1,193 @@
+//! What can be done with the list of songs and the sound, and the keys for it. The menu shows these in the list.
+
+use crate::browser::Purpose;
+use crate::sdl::{self, Modifiers};
+use crate::songs::Sort;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Action {
+    Remove,
+    RemoveAll,
+    /// Takes out the songs whose files are gone.
+    RemoveMissing,
+    /// Leaves only one of each song that is there more than once.
+    RemoveDoubles,
+    /// Leaves only the selected songs.
+    Crop,
+    /// Or none, if all of them are selected.
+    SelectAll,
+    SelectNone,
+    /// Selects the others instead.
+    Invert,
+    Sort(Sort),
+    StopAfter,
+    JumpTo,
+    SavePlaylist,
+    OpenPlaylist,
+    Info,
+    /// Shows the folders.
+    Browse(Purpose),
+    /// Shows all of these.
+    Menu,
+    /// Moves the sound this far to the right, or to the left if it is less than 0.
+    Balance(i32),
+    /// Whether all songs are played about equally loud.
+    Even,
+    Mini,
+    /// Shows the list, or hides it.
+    ShowList,
+    /// Shrinks the list to a bar, and back.
+    ListBar,
+    /// Gives the list a window of its own, or puts it back under the player.
+    Undock,
+    /// Puts the selected songs in the queue, or takes them out if they all are.
+    Queue,
+}
+
+impl Action {
+    /// Whether it changes the songs in the list, which are selected, or which are queued.
+    pub fn changes_songs(self) -> bool {
+        matches!(
+            self,
+            Action::Remove | Action::RemoveAll | Action::RemoveMissing | Action::RemoveDoubles | Action::Crop | Action::SelectAll
+                | Action::SelectNone | Action::Invert | Action::Sort(_) | Action::Queue
+        )
+    }
+
+    /// Whether whatever the list shows can stay.
+    pub fn leaves_list_alone(self) -> bool {
+        matches!(self, Action::Balance(_) | Action::Even | Action::Mini | Action::ShowList | Action::ListBar | Action::Undock)
+    }
+}
+
+pub struct Entry { pub name: &'static str, key: u32, with: Modifiers, pub action: Action }
+
+const NONE: Modifiers = Modifiers { control: false, shift: false, alt: false };
+const CTRL: Modifiers = Modifiers { control: true, ..NONE };
+const CTRL_SHIFT: Modifiers = Modifiers { shift: true, ..CTRL };
+const SHIFT: Modifiers = Modifiers { shift: true, ..NONE };
+const ALT: Modifiers = Modifiers { alt: true, ..NONE };
+
+/// How much one press moves the balance.
+const BALANCE_STEP: i32 = 10;
+
+const fn entry(name: &'static str, with: Modifiers, key: u32, action: Action) -> Entry {
+    Entry { name, key, with, action }
+}
+
+/// Where Winamp has the same, it has the same key.
+pub const ACTIONS: [Entry; 25] = [
+    entry("Remove the selected songs", NONE, sdl::KEY_DELETE, Action::Remove),
+    entry("Remove all songs", CTRL, 'n' as u32, Action::RemoveAll),
+    entry("Remove all but the selected songs", CTRL, sdl::KEY_DELETE, Action::Crop),
+    entry("Remove missing files", ALT, sdl::KEY_DELETE, Action::RemoveMissing),
+    entry("Remove duplicate entries", SHIFT, sdl::KEY_DELETE, Action::RemoveDoubles),
+    entry("Select all songs", CTRL, 'a' as u32, Action::SelectAll),
+    entry("Select none", NONE, sdl::KEY_ESCAPE, Action::SelectNone),
+    entry("Select the others instead", CTRL, 'i' as u32, Action::Invert),
+    entry("Sort by title", CTRL_SHIFT, '1' as u32, Action::Sort(Sort::Title)),
+    entry("Sort by file name", CTRL_SHIFT, '2' as u32, Action::Sort(Sort::FileName)),
+    entry("Turn the order around", CTRL, 'r' as u32, Action::Sort(Sort::Reverse)),
+    entry("Mix the order", CTRL_SHIFT, 'r' as u32, Action::Sort(Sort::Random)),
+    entry("Stop after this song", CTRL, 'v' as u32, Action::StopAfter),
+    entry("Jump to a time", CTRL, 'j' as u32, Action::JumpTo),
+    entry("Save as a playlist", CTRL, 's' as u32, Action::SavePlaylist),
+    entry("Open a playlist", CTRL, 'o' as u32, Action::OpenPlaylist),
+    entry("About this song", ALT, '3' as u32, Action::Info),
+    entry("Even volume for all songs", NONE, 'e' as u32, Action::Even),
+    entry("Balance to the left", SHIFT, sdl::KEY_LEFT, Action::Balance(-BALANCE_STEP)),
+    entry("Balance to the right", SHIFT, sdl::KEY_RIGHT, Action::Balance(BALANCE_STEP)),
+    entry("Mini mode", CTRL, 'w' as u32, Action::Mini),
+    entry("Show or hide the playlist", ALT, 'e' as u32, Action::ShowList),
+    entry("Shrink the playlist to a bar", CTRL_SHIFT, 'w' as u32, Action::ListBar),
+    entry("Undock the playlist, or dock it", CTRL_SHIFT, 'd' as u32, Action::Undock),
+    entry("Queue the selected songs, or not", NONE, 'q' as u32, Action::Queue),
+];
+
+impl Entry {
+    /// The keys for it, such as "Ctrl+Shift+R".
+    pub fn keys(&self) -> String {
+        let mut keys = String::new();
+        for (down, name) in [(self.with.control, "Ctrl+"), (self.with.shift, "Shift+"), (self.with.alt, "Alt+")] {
+            if down {
+                keys.push_str(name);
+            }
+        }
+        match (self.key, char::from_u32(self.key)) {
+            (sdl::KEY_DELETE, _) => keys.push_str("Delete"),
+            (sdl::KEY_ESCAPE, _) => keys.push_str("Esc"),
+            (sdl::KEY_LEFT, _) => keys.push_str("Left"),
+            (sdl::KEY_RIGHT, _) => keys.push_str("Right"),
+            (_, Some(letter)) => keys.push(letter.to_ascii_uppercase()),
+            (_, None) => {}
+        }
+        keys
+    }
+}
+
+pub fn action_for(key: u32, with: Modifiers) -> Option<Action> {
+    ACTIONS.iter().find(|entry| entry.key == key && entry.with == with).map(|entry| entry.action)
+}
+
+/// The keys under the list. Each opens a stack of more keys above it.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Stack { Add, Remove, Select, Misc, List }
+
+pub enum Does {
+    Act(Action),
+    /// Opens a list of these beside it.
+    Fly(&'static [Action]),
+}
+
+pub struct Item { pub name: &'static str, pub does: Does }
+
+const fn act(name: &'static str, action: Action) -> Item {
+    Item { name, does: Does::Act(action) }
+}
+
+// Skins have a picture for each item, so a new one also needs a line in `STACKS` in classic.rt.
+const ADD: [Item; 2] = [act("Folder", Action::Browse(Purpose::AddFolder)), act("File", Action::Browse(Purpose::AddFile))];
+const REMOVE: [Item; 4] = [
+    Item { name: "Misc...", does: Does::Fly(&[Action::RemoveMissing, Action::RemoveDoubles]) },
+    act("All", Action::RemoveAll), act("Crop", Action::Crop), act("Selected", Action::Remove),
+];
+const SELECT: [Item; 3] = [act("Invert", Action::Invert), act("None", Action::SelectNone), act("All", Action::SelectAll)];
+const MISC: [Item; 3] = [
+    Item {
+        name: "Sort...",
+        does: Does::Fly(&[
+            Action::Sort(Sort::Title), Action::Sort(Sort::FileName), Action::Sort(Sort::Reverse), Action::Sort(Sort::Random),
+        ]),
+    },
+    act("Info", Action::Info), act("More", Action::Menu),
+];
+const LIST: [Item; 3] = [act("New", Action::RemoveAll), act("Save", Action::SavePlaylist), act("Load", Action::OpenPlaylist)];
+
+impl Stack {
+    /// From the top down, in the same order as in Winamp.
+    pub fn items(self) -> &'static [Item] {
+        match self {
+            Stack::Add => &ADD,
+            Stack::Remove => &REMOVE,
+            Stack::Select => &SELECT,
+            Stack::Misc => &MISC,
+            Stack::List => &LIST,
+        }
+    }
+
+    /// What the list beside this item offers, if there is one.
+    pub fn flyout(self, item: usize) -> &'static [Action] {
+        match self.items().get(item) {
+            Some(Item { does: Does::Fly(actions), .. }) => actions,
+            _ => &[],
+        }
+    }
+}
+
+/// What the menu says about this action: its name, and the keys for it.
+pub fn words(action: Action) -> (&'static str, String) {
+    match ACTIONS.iter().find(|entry| entry.action == action) {
+        Some(entry) => (entry.name, entry.keys()),
+        None => ("", String::new()),
+    }
+}

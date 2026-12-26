@@ -1,0 +1,25 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rattleamp.crate.given use mix-impl-Mix-apply-given
+from Rattle.rattleamp.crate.given use sdl-c_text-given
+from Rattle.rattleamp.crate.given use wire-sounds-given
+from RattleGenerated.Prelude use length, ℕ, ◌%◌, ◌/◌, ◌*◌, ◌+◌, ◌≡◌, ◌≤◌, ◌⊎◌
+
+-- Each frame that has been read gave 4 bytes, and each side of it 2.
+abbrev pub mix-impl-Mix-apply {𝓁} : mix-impl-Mix-apply-given {𝓁, _}
+mix-impl-Mix-apply = record {
+  loop-frame = λ now. length now.out.old ≡ 4 * now.frame;
+  loop-side = λ now. length now.out.old ≡ 4 * now.frame + 2 * now.side;
+}
+
+-- Room is left for the zero.
+abbrev pub sdl-c_text {𝓁} : sdl-c_text-given {𝓁, _}
+sdl-c_text = record { loop-byte = λ now. length now.copy ≤ 65535; }
+
+-- What is left always starts at a whole frame, and every message but the last is full.
+abbrev pub wire-sounds {𝓁} : wire-sounds-given {𝓁, _}
+wire-sounds = record {
+  loop-at = λ now. (now.at % 4 ≡ 0) × (now.at ≤ length now.frames.now) × ((now.at % 4096 ≡ 0) ⊎ (now.at ≡ length now.frames.now))
+    × (length now.out.old ≡ length now.out-initial.old + now.at + 4 * ((now.at + 4095) / 4096));
+}

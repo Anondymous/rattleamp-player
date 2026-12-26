@@ -1,0 +1,121 @@
+//! Typing something in the first row of the list: what to find, or an answer to a question.
+
+/// A line of text that is being typed.
+pub struct Entry {
+    text: String,
+    longest: usize,
+    /// Whether all of it is selected. Then the next letter replaces it.
+    selected: bool,
+}
+
+impl Entry {
+    pub fn new(longest: usize) -> Entry {
+        Entry { text: String::new(), longest, selected: false }
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Adds what was typed, but only the letters that are allowed here.
+    pub fn add<F: Fn(char) -> bool>(&mut self, typed: &str, allowed: F) {
+        let mut count = self.text.chars().count();
+        for letter in typed.chars() {
+            if letter.is_control() || !allowed(letter) {
+                continue;
+            }
+            if self.selected {
+                self.clear();
+                count = 0;
+            }
+            if count < self.longest {
+                self.text.push(letter);
+                count += 1;
+            }
+        }
+    }
+
+    pub fn delete_letter(&mut self) {
+        if self.selected {
+            self.clear();
+        } else {
+            let _ = self.text.pop();
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.selected = false;
+    }
+
+    pub fn select_all(&mut self) {
+        self.selected = !self.text.is_empty();
+    }
+
+    pub fn select_none(&mut self) {
+        self.selected = false;
+    }
+
+    pub fn selected(&self) -> bool {
+        self.selected
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Question {
+    /// Which time to jump to in the song.
+    Time,
+    /// What to call the playlist.
+    SaveAs,
+}
+
+pub struct Ask {
+    pub question: Question,
+    pub answer: Entry,
+    /// Whether to go ahead although something would be replaced. Any change to the answer takes that back.
+    pub sure: bool,
+}
+
+impl Ask {
+    pub fn new(question: Question) -> Ask {
+        let longest = match question {
+            Question::Time => 8,
+            Question::SaveAs => 60,
+        };
+        Ask { question, answer: Entry::new(longest), sure: false }
+    }
+
+    /// Shown while nothing has been typed.
+    pub fn hint(&self) -> &'static str {
+        match self.question {
+            Question::Time => "Jump to a time, such as 1:30",
+            Question::SaveAs => "A name for the playlist",
+        }
+    }
+
+    pub fn add(&mut self, typed: &str) {
+        self.sure = false;
+        match self.question {
+            Question::SaveAs => self.answer.add(typed, |letter| letter != '/'),
+            Question::Time => self.answer.add(typed, |letter| letter.is_ascii_digit() || letter == ':'),
+        }
+    }
+
+    /// Takes back the last letter, or all of them.
+    pub fn delete(&mut self, all: bool) {
+        self.sure = false;
+        if all { self.answer.clear() } else { self.answer.delete_letter() }
+    }
+}
+
+/// The seconds in a time such as "90", "1:30" or "1:02:03". None if it isn't one.
+pub fn seconds(time: &str) -> Option<u32> {
+    let mut total: u32 = 0;
+    let mut parts = 0;
+    for part in time.split(':') {
+        let number = part.parse::<u32>().ok()?;
+        total = total.checked_mul(60)?.checked_add(number)?;
+        parts += 1;
+    }
+    if parts <= 3 { Some(total) } else { None }
+}

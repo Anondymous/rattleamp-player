@@ -1,0 +1,726 @@
+//! The window, text and speakers. Every call into SDL is in this file, wrapped so that the rest of
+//! the program needs no unsafe code.
+
+use std::cell::{Cell, RefCell};
+use std::ffi::c_int;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+mod handle;
+
+use handle::{RawFont, RawRenderer, RawSurface, RawTexture, RawWindow};
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+pub struct Color { pub r: u8, pub g: u8, pub b: u8, pub a: u8 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Rect { pub x: i32, pub y: i32, pub w: i32, pub h: i32 }
+
+impl Rect {
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+
+    /// Whether SDL can work with it. It adds without checking, so with numbers near the largest it would draw outside
+    /// of the window's memory. This is far more than any screen.
+    fn is_small(&self) -> bool
+        ensures { result ≡ true → specs.is_small self.now }
+    {
+        let small = |number: i32| number >= -MOST && number <= MOST;
+        small(self.x) && small(self.y) && small(self.w) && small(self.h)
+    }
+}
+
+/// The largest number in a `Rect` for SDL: 2 to the power of 20.
+const MOST: i32 = 1048576;
+
+/// SDL makes no larger windows. This is also in what the C functions require.
+const MOST_SIZE: i32 = 16384;
+
+/// See `Window::move_out_of_sight`.
+const PAST_THE_EDGE: i32 = 28;
+
+/// SDL_Event is 56 bytes, aligned to 8.
+type RawEvent = [u64; 7];
+
+const INIT_VIDEO: u32 = 0x20;
+const INIT_AUDIO: u32 = 0x10;
+const WINDOW_CENTERED: c_int = 0x2FFF0000;
+/// Draw at the screen's own resolution.
+const WINDOW_ALLOW_HIGHDPI: u32 = 0x2000;
+const WINDOW_BORDERLESS: u32 = 0x10;
+/// Keeps a second window from getting a place of its own in the taskbar.
+const WINDOW_SKIP_TASKBAR: u32 = 0x10000;
+const EVENT_QUIT: u32 = 0x100;
+const EVENT_KEY_DOWN: u32 = 0x300;
+const EVENT_KEY_UP: u32 = 0x301;
+const EVENT_TEXT: u32 = 0x303;
+const EVENT_MOUSE_MOVE: u32 = 0x400;
+const EVENT_MOUSE_DOWN: u32 = 0x401;
+const EVENT_MOUSE_UP: u32 = 0x402;
+const EVENT_WHEEL: u32 = 0x403;
+const EVENT_WINDOW: u32 = 0x200;
+// What can happen to a window.
+const WINDOW_MOVED: u8 = 4;
+const WINDOW_MINIMIZED: u8 = 7;
+const WINDOW_RESTORED: u8 = 9;
+const WINDOW_GOT_KEYS: u8 = 12;
+const WINDOW_CLOSE: u8 = 14;
+const WINDOW_HIT_TEST: u8 = 16;
+const LEFT_BUTTON: u8 = 1;
+const RIGHT_BUTTON: u8 = 3;
+const LEFT_IS_DOWN: u32 = 1;
+/// Either Ctrl key.
+const CONTROL: u16 = 0xC0;
+const SHIFT: u16 = 0x03;
+const ALT: u16 = 0x0300;
+
+pub const KEY_A: u32 = 'a' as u32;
+pub const KEY_BACKSPACE: u32 = 8;
+pub const KEY_ENTER: u32 = 13;
+pub const KEY_PAD_ENTER: u32 = 0x4000_0058;
+pub const KEY_ESCAPE: u32 = 27;
+pub const KEY_DELETE: u32 = 127;
+pub const KEY_SPACE: u32 = 32;
+pub const KEY_RIGHT: u32 = 0x4000_004F;
+pub const KEY_LEFT: u32 = 0x4000_0050;
+pub const KEY_DOWN: u32 = 0x4000_0051;
+pub const KEY_UP: u32 = 0x4000_0052;
+pub const KEY_HOME: u32 = 0x4000_004A;
+pub const KEY_END: u32 = 0x4000_004D;
+pub const KEY_PAGE_UP: u32 = 0x4000_004B;
+pub const KEY_PAGE_DOWN: u32 = 0x4000_004E;
+
+// What each of these does to memory is a promise that nobody checks: Rattle's proof check takes it at its word, and
+// proves that this program keeps to what comes after `requires`. "What is proven.md" says how they were checked.
+// `#[unconfined]` marks those that can end the program, as when the X server goes away.
+unsafe extern "C" {
+    #[unconfined]
+    safe fn SDL_Init(flags: u32) -> c_int;
+    #[unconfined]
+    safe fn SDL_Quit();
+    #[unconfined]
+    safe fn SDL_GetModState() -> c_int;
+    safe fn SDL_GetErrorMsg(into: &mut [u8]) -> *const u8
+        requires { (0 < length into.old) × (length into.old < 2 ^ 31) };
+    // Ending a renderer ends its textures too, and SDL_Quit ends every window. The proofs don't know that. The order in
+    // which Sheet, Session and the windows below let go of things sees to it.
+    #[unconfined]
+    safe fn SDL_DestroyWindow(window: &'static mut RawWindow);
+    #[unconfined]
+    safe fn SDL_DestroyRenderer(renderer: &'static mut RawRenderer);
+    #[unconfined]
+    safe fn SDL_SetRenderDrawColor(renderer: &RawRenderer, r: u8, g: u8, b: u8, a: u8) -> c_int;
+    #[unconfined]
+    safe fn SDL_RenderSetClipRect(renderer: &RawRenderer, area: &Rect) -> c_int
+        requires { specs.is_small area.now };
+    #[unconfined]
+    safe fn SDL_RenderFillRect(renderer: &RawRenderer, area: &Rect) -> c_int
+        requires { specs.is_small area.now };
+    #[unconfined]
+    safe fn SDL_RenderCopy(renderer: &RawRenderer, texture: &RawTexture, from: &Rect, to: &Rect) -> c_int
+        requires { (specs.is_small from.now) × (specs.is_small to.now) };
+    #[unconfined]
+    safe fn SDL_CreateTextureFromSurface(renderer: &RawRenderer, surface: &RawSurface) -> Option<&'static mut RawTexture>;
+    #[unconfined]
+    safe fn SDL_QueryTexture(texture: &RawTexture, format: Option<&mut u32>, access: Option<&mut c_int>, w: &mut c_int, h: &mut c_int) -> c_int;
+    #[unconfined]
+    safe fn SDL_DestroyTexture(texture: &'static mut RawTexture);
+    safe fn SDL_FreeSurface(surface: &'static mut RawSurface);
+    #[unconfined]
+    safe fn SDL_WaitEventTimeout(event: &mut RawEvent, milliseconds: c_int) -> c_int;
+    safe fn SDL_CloseAudioDevice(device: u32);
+    safe fn SDL_PauseAudioDevice(device: u32, pause: c_int);
+    safe fn SDL_GetQueuedAudioSize(device: u32) -> u32;
+    safe fn SDL_ClearQueuedAudio(device: u32);
+    safe fn SDL_QueueAudio(device: u32, data: &[u8]) -> c_int
+        requires { length data.now < 2 ^ 32 };
+    safe fn TTF_Init() -> c_int;
+    safe fn TTF_Quit();
+    safe fn TTF_CloseFont(font: &'static mut RawFont);
+    #[unconfined]
+    safe fn SDL_GetWindowID(window: &RawWindow) -> u32;
+    #[unconfined]
+    safe fn SDL_GetWindowPosition(window: &RawWindow, x: &mut c_int, y: &mut c_int);
+    #[unconfined]
+    safe fn SDL_GetWindowSize(window: &RawWindow, w: &mut c_int, h: &mut c_int);
+    #[unconfined]
+    safe fn SDL_RenderSetViewport(renderer: &RawRenderer, area: &Rect) -> c_int
+        requires { specs.is_small area.now };
+    #[unconfined]
+    safe fn SDL_GetNumVideoDisplays() -> c_int;
+    #[unconfined]
+    safe fn SDL_GetDisplayBounds(which: c_int, area: &mut Rect) -> c_int;
+    #[unconfined]
+    safe fn SDL_MinimizeWindow(window: &RawWindow);
+    #[unconfined]
+    safe fn SDL_SetWindowInputFocus(window: &RawWindow) -> c_int;
+
+    // From "window/window.c".
+    #[unconfined]
+    safe fn rattleamp_renderer(window: &RawWindow) -> Option<&'static mut RawRenderer>;
+    safe fn rattleamp_hints();
+    #[unconfined]
+    safe fn rattleamp_window(title: &[u8], x: c_int, y: c_int, w: c_int, h: c_int, flags: u32) -> Option<&'static mut RawWindow>
+        requires { specs.is_c_text title.now × (pos 1 ≤ℤ w) × (w ≤ℤ pos 16384) × (pos 1 ≤ℤ h) × (h ≤ℤ pos 16384) };
+    #[unconfined]
+    safe fn rattleamp_window_of(owner: &RawWindow, title: &[u8], x: c_int, y: c_int, w: c_int, h: c_int, flags: u32) -> Option<&'static mut RawWindow>
+        requires { specs.is_c_text title.now × (pos 1 ≤ℤ w) × (w ≤ℤ pos 16384) × (pos 1 ≤ℤ h) × (h ≤ℤ pos 16384) };
+    #[unconfined]
+    safe fn rattleamp_resize(window: &RawWindow, w: c_int, h: c_int)
+        requires { (pos 1 ≤ℤ w) × (w ≤ℤ pos 16384) × (pos 1 ≤ℤ h) × (h ≤ℤ pos 16384) };
+    #[unconfined]
+    safe fn rattleamp_show(window: &RawWindow, renderer: &RawRenderer, areas: &[Rect]);
+    /// Only for our own fonts. The library that reads them is not made for hostile ones.
+    safe fn rattleamp_font(file: &[u8], size: c_int) -> Option<&'static mut RawFont>
+        requires { specs.is_c_text file.now };
+    safe fn rattleamp_write(font: &RawFont, text: &[u8], color: Color) -> Option<&'static mut RawSurface>
+        requires { specs.is_c_text text.now };
+    safe fn rattleamp_measure(font: &RawFont, text: &[u8], width: c_int, count: &mut c_int) -> c_int
+        requires { specs.is_c_text text.now };
+    /// None unless there are w * h * 4 bytes.
+    #[unconfined]
+    safe fn rattleamp_picture(renderer: &RawRenderer, w: c_int, h: c_int, pixels: &[u8]) -> Option<&'static mut RawTexture>;
+    /// 0 if they can't be used.
+    safe fn rattleamp_speakers(rate: c_int, samples: u16) -> u32;
+    #[unconfined]
+    safe fn rattleamp_drag_by(window: &RawWindow, which: c_int, areas: &[Rect]);
+    #[unconfined]
+    safe fn rattleamp_move(window: &RawWindow, x: c_int, y: c_int);
+    #[unconfined]
+    safe fn rattleamp_mouse(window: &RawWindow, x: &mut c_int, y: &mut c_int) -> c_int;
+}
+
+/// No line on screen and no file name of ours is nearly this long. SDL's text library counts in small numbers, which
+/// a much longer text could overflow.
+const MOST_TEXT: usize = 65535;
+
+/// C text: ends with a zero byte and has none inside. What is too long is cut off.
+fn c_text(text: &str) -> Vec<u8>
+    ensures { specs.is_c_text result }
+{
+    let mut copy = Vec::new();
+    for &byte in text.as_bytes() {
+        if byte != 0 && copy.len() < MOST_TEXT {
+            copy.push(byte);
+        }
+    }
+    copy.push(0);
+    copy
+}
+
+/// What is longer of SDL's last error message is cut off.
+const ERROR_BYTES: usize = 1024;
+
+fn failure(what: &str) -> String {
+    let mut text = [0u8; ERROR_BYTES];
+    SDL_GetErrorMsg(&mut text);
+    let mut length = 0;
+    while length < ERROR_BYTES && text[length] != 0 {
+        length += 1;
+    }
+    format!("{}: {}", what, String::from_utf8_lossy(&text[..length]))
+}
+
+/// Which of these keys are down.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Modifiers { pub control: bool, pub shift: bool, pub alt: bool }
+
+impl Modifiers {
+    fn from(bits: u16) -> Modifiers {
+        Modifiers { control: bits & CONTROL != 0, shift: bits & SHIFT != 0, alt: bits & ALT != 0 }
+    }
+}
+
+/// What happened to a window.
+pub enum Change {
+    /// `Window::place` says where to.
+    Moved,
+    Minimized,
+    /// It is back after it was minimized.
+    Shown,
+    /// It has got the keyboard, mostly by a click.
+    GotKeys,
+    /// It was pressed where the desktop drags it by.
+    Grabbed,
+    /// Somebody wants it closed.
+    Close,
+    /// Anything else. Its picture may be gone.
+    Redraw,
+}
+
+pub enum Event {
+    Quit,
+    /// The left mouse button, and where the mouse is.
+    MouseDown(i32, i32, Modifiers),
+    /// Also whether the left button is down.
+    MouseMove(i32, i32, bool),
+    MouseUp(i32, i32),
+    /// The right mouse button.
+    RightDown(i32, i32),
+    /// Notches of the wheel. Up is positive.
+    Wheel(i32),
+    /// A key that went down. Letters are small letters. `held` is whether this is only the key
+    /// repeating as it is held down.
+    KeyDown { key: u32, held: bool, with: Modifiers },
+    /// What was typed, after the keys that did it.
+    Text(String),
+    Window(Change),
+    Other,
+}
+
+/// The text in a text event: up to 32 bytes from byte 12 on, ended by a zero.
+fn typed(raw: &RawEvent) -> String {
+    let mut bytes = Vec::new();
+    for i in 12..44 {
+        let byte = (raw[i / 8] >> (i % 8 * 8)) as u8;
+        if byte == 0 {
+            break;
+        }
+        bytes.push(byte);
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// SDL and its text library, while they run. Every window, font and picture holds on to this, so they
+/// stop only after the last of those is gone, in whatever order those are dropped.
+struct Session { }
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        TTF_Quit();
+        SDL_Quit();
+    }
+}
+
+pub struct Font { font: Option<&'static mut RawFont>, _session: Rc<Session> }
+
+impl Font {
+    /// Needs an open window, which starts SDL's text library.
+    pub fn open(window: &Window, file: &str, size: i32) -> Result<Font, String> {
+        match rattleamp_font(&c_text(file), size) {
+            Some(font) => Ok(Font { font: Some(font), _session: window.sheet.session.clone() }),
+            None => Err(failure("Can't open the font")),
+        }
+    }
+
+    /// The text, or as much of its start as fits in this width, with "…" after it.
+    pub fn fit(&self, text: &str, width: i32) -> String {
+        let mut fits = 0;
+        let measured = match &self.font {
+            Some(font) => rattleamp_measure(font, &c_text(text), width, &mut fits),
+            None => -1,
+        };
+        if measured != 0 {
+            return String::new();
+        }
+        let mut count = 0;
+        for _ in text.chars() {
+            count += 1;
+        }
+        if fits >= count {
+            return String::from(text);
+        }
+        let mut cut = String::new();
+        let mut taken = 0;
+        for letter in text.chars() {
+            // The dots are about as wide as two letters.
+            if taken + 2 >= fits {
+                break;
+            }
+            cut.push(letter);
+            taken += 1;
+        }
+        cut.push('…');
+        cut
+    }
+}
+
+impl Drop for Font {
+    fn drop(&mut self) {
+        if let Some(font) = self.font.take() {
+            TTF_CloseFont(font);
+        }
+    }
+}
+
+/// A picture that SDL keeps, ready to draw. Its window's drawing stays until the picture is dropped.
+pub struct Picture { texture: Option<&'static mut RawTexture>, _sheet: Rc<Sheet>, pub w: i32, pub h: i32 }
+
+impl Drop for Picture {
+    fn drop(&mut self) {
+        if let Some(texture) = self.texture.take() {
+            SDL_DestroyTexture(texture);
+        }
+    }
+}
+
+impl Sheet {
+    fn make(session: Rc<Session>, owner: Option<&RawWindow>, title: &str, place: (i32, i32), size: (i32, i32), flags: u32) -> Result<Sheet, String> {
+        assert!(size.0 >= 1 && size.0 <= MOST_SIZE && size.1 >= 1 && size.1 <= MOST_SIZE);
+        let (title, flags) = (c_text(title), WINDOW_ALLOW_HIGHDPI | flags);
+        let window = match owner {
+            Some(owner) => rattleamp_window_of(owner, &title, place.0, place.1, size.0, size.1, flags),
+            None => rattleamp_window(&title, place.0, place.1, size.0, size.1, flags),
+        };
+        let window = match window {
+            Some(window) => window,
+            None => return Err(failure("Can't open a window")),
+        };
+        // From here on, dropping this cleans up whatever has been made.
+        let mut made = Sheet { renderer: None, window: Some(window), session };
+        made.renderer = match &made.window {
+            Some(window) => rattleamp_renderer(window),
+            None => None,
+        };
+        if made.renderer.is_none() {
+            return Err(failure("Can't draw in the window"));
+        }
+        Ok(made)
+    }
+}
+
+/// What SDL has for one window. It ends when the window and all of its pictures are dropped.
+struct Sheet {
+    renderer: Option<&'static mut RawRenderer>,
+    window: Option<&'static mut RawWindow>,
+    session: Rc<Session>,
+}
+
+impl Drop for Sheet {
+    /// In this order: SDL's renderer goes on using its window.
+    fn drop(&mut self) {
+        if let Some(renderer) = self.renderer.take() {
+            SDL_DestroyRenderer(renderer);
+        }
+        if let Some(window) = self.window.take() {
+            SDL_DestroyWindow(window);
+        }
+    }
+}
+
+/// What a window is for. There is at most one for each, not counting those that are out of sight and about to end.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Role { Player, List, Finder }
+
+/// SDL was started in this process. It never is again: stopping it ends every window there is, also those of
+/// another start.
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+/// SDL runs until the last window, font and picture is gone.
+pub struct Window {
+    sheet: Rc<Sheet>,
+    role: Role,
+    /// The likes of Ctrl that were down at the last event. SDL's own answer can be ahead of the events.
+    with: Cell<u16>,
+    /// The areas that were drawn on since it last showed.
+    drawn: RefCell<Vec<Rect>>,
+}
+
+impl Window {
+    /// The first window. This works only once. `frame` says whether it gets the frame and title bar that every other
+    /// window has, and `sound` whether SDL is to play sound too.
+    pub fn open(title: &str, width: i32, height: i32, frame: bool, sound: bool) -> Result<Window, String> {
+        if STARTED.swap(true, Ordering::SeqCst) {
+            return Err(String::from("There already was a first window"));
+        }
+        rattleamp_hints();
+        if SDL_Init(if sound { INIT_VIDEO | INIT_AUDIO } else { INIT_VIDEO }) != 0 {
+            return Err(failure("Can't start the window and sound library"));
+        }
+        // From here on, dropping this stops SDL again.
+        let session = Rc::new(Session { });
+        if TTF_Init() != 0 {
+            return Err(failure("Can't start the text library"));
+        }
+        let flags = if frame { 0 } else { WINDOW_BORDERLESS };
+        let sheet = Sheet::make(session, None, title, (WINDOW_CENTERED, WINDOW_CENTERED), (width, height), flags)?;
+        Ok(Window { sheet: Rc::new(sheet), role: Role::Player, with: Cell::new(0), drawn: RefCell::new(Vec::new()) })
+    }
+
+    /// One more window, without a frame, with its top left corner at this place on the screen. It belongs to this one and
+    /// stays over it.
+    pub fn open_another(&self, role: Role, title: &str, place: (i32, i32), size: (i32, i32)) -> Result<Window, String> {
+        let flags = WINDOW_BORDERLESS | WINDOW_SKIP_TASKBAR;
+        let sheet = Sheet::make(self.sheet.session.clone(), self.raw(), title, place, size, flags)?;
+        Ok(Window { sheet: Rc::new(sheet), role, with: Cell::new(0), drawn: RefCell::new(Vec::new()) })
+    }
+
+    /// This is always there. Only dropping the last `Sheet` takes it out.
+    fn raw(&self) -> Option<&RawWindow> {
+        match &self.sheet.window {
+            Some(window) => Some(&**window),
+            None => None,
+        }
+    }
+
+    /// So is this.
+    fn renderer(&self) -> Option<&RawRenderer> {
+        match &self.sheet.renderer {
+            Some(renderer) => Some(&**renderer),
+            None => None,
+        }
+    }
+
+    /// The number that its events have. No two windows ever get the same.
+    pub fn id(&self) -> u32 {
+        self.raw().map_or(0, |window| SDL_GetWindowID(window))
+    }
+
+    /// Where its top left corner is on the screen.
+    pub fn place(&self) -> (i32, i32) {
+        let (mut x, mut y) = (0, 0);
+        if let Some(window) = self.raw() {
+            SDL_GetWindowPosition(window, &mut x, &mut y);
+        }
+        (x, y)
+    }
+
+    /// Where the mouse is on the screen now, and whether its left button is down.
+    pub fn mouse(&self) -> ((i32, i32), bool) {
+        let (mut x, mut y) = (0, 0);
+        let down = match self.raw() {
+            Some(window) => rattleamp_mouse(window, &mut x, &mut y),
+            None => 0,
+        };
+        ((x, y), down != 0)
+    }
+
+    /// Doesn't wait until the desktop has done it. `place` only changes once it has.
+    pub fn move_to(&self, place: (i32, i32)) {
+        if let Some(window) = self.raw() {
+            rattleamp_move(window, place.0, place.1);
+        }
+    }
+
+    /// Waits up to this long for something to happen in any window. 0 doesn't wait. With it comes the
+    /// window's number, which means nothing for `Quit` and `Other`.
+    pub fn next_event(&self, milliseconds: i32) -> Option<(u32, Event)> {
+        let mut raw: RawEvent = [0; 7];
+        if SDL_WaitEventTimeout(&mut raw, milliseconds) == 0 {
+            return None;
+        }
+        // Mouse events have the button at byte 16, x at byte 20 and y at byte 24. Key events have
+        // the key at byte 20, whether it is repeating at byte 13, and the likes of Ctrl at byte 24.
+        let held = (raw[1] >> 40) as u8 != 0;
+        let button = raw[2] as u8;
+        let x = (raw[2] >> 32) as i32;
+        let y = raw[3] as i32;
+        match raw[0] as u32 {
+            EVENT_KEY_DOWN | EVENT_KEY_UP => self.with.set(raw[3] as u16),
+            // One of those keys may have changed while another window had the keyboard.
+            EVENT_WINDOW => self.with.set(SDL_GetModState() as u16),
+            _ => {}
+        }
+        let event = match raw[0] as u32 {
+            EVENT_QUIT => Event::Quit,
+            EVENT_MOUSE_DOWN if button == LEFT_BUTTON => Event::MouseDown(x, y, Modifiers::from(self.with.get())),
+            EVENT_MOUSE_DOWN if button == RIGHT_BUTTON => Event::RightDown(x, y),
+            EVENT_MOUSE_UP if button == LEFT_BUTTON => Event::MouseUp(x, y),
+            // For moves, bytes 16 to 19 have the buttons that are down.
+            EVENT_MOUSE_MOVE => Event::MouseMove(x, y, raw[2] as u32 & LEFT_IS_DOWN != 0),
+            // For the wheel, byte 20 holds the notches.
+            EVENT_WHEEL => Event::Wheel(x),
+            // What happened is at byte 12.
+            EVENT_WINDOW => Event::Window(match (raw[1] >> 32) as u8 {
+                WINDOW_MOVED => Change::Moved,
+                WINDOW_MINIMIZED => Change::Minimized,
+                WINDOW_RESTORED => Change::Shown,
+                WINDOW_GOT_KEYS => Change::GotKeys,
+                WINDOW_CLOSE => Change::Close,
+                WINDOW_HIT_TEST => Change::Grabbed,
+                _ => Change::Redraw,
+            }),
+            EVENT_KEY_DOWN => Event::KeyDown { key: x as u32, held, with: Modifiers::from(raw[3] as u16) },
+            EVENT_TEXT => Event::Text(typed(&raw)),
+            _ => Event::Other,
+        };
+        // All of these have their window at byte 8.
+        Some((raw[1] as u32, event))
+    }
+
+    /// From here on, only this area is drawn on. `top` is what is at the top of the window: places for
+    /// drawing count from there.
+    pub fn draw_in(&self, area: Rect, top: i32) {
+        let whole = Rect { x: 0, y: -top, w: area.x + area.w, h: area.y + area.h };
+        assert!(whole.is_small() && area.is_small());
+        self.drawn.borrow_mut().push(Rect { y: area.y - top, ..area });
+        if let Some(renderer) = self.renderer() {
+            SDL_RenderSetViewport(renderer, &whole);
+            SDL_RenderSetClipRect(renderer, &area);
+        }
+    }
+
+    pub fn fill(&self, area: Rect, color: Color) {
+        assert!(area.is_small());
+        if let Some(renderer) = self.renderer() {
+            SDL_SetRenderDrawColor(renderer, color.r, color.g, color.b, color.a);
+            SDL_RenderFillRect(renderer, &area);
+        }
+    }
+
+    /// One line of text as a picture. There is none for text that can't be drawn, such as no letters.
+    pub fn write(&self, font: &Font, text: &str, color: Color) -> Option<Picture> {
+        let (renderer, font) = match (self.renderer(), &font.font) {
+            (Some(renderer), Some(font)) => (renderer, font),
+            _ => return None,
+        };
+        let surface = rattleamp_write(font, &c_text(text), color)?;
+        let texture = SDL_CreateTextureFromSurface(renderer, surface);
+        SDL_FreeSurface(surface);
+        let texture = texture?;
+        let (mut w, mut h) = (0, 0);
+        SDL_QueryTexture(texture, None, None, &mut w, &mut h);
+        let picture = Picture { texture: Some(texture), _sheet: self.sheet.clone(), w, h };
+        // Too long a line to draw.
+        if w > MOST || h > MOST { None } else { Some(picture) }
+    }
+
+    /// Draws a picture with its left at x, in the middle of the space from y that is h high.
+    /// What doesn't fit in that height is cut off: letters can have any number of accents.
+    pub fn stamp(&self, picture: &Picture, x: i32, y: i32, h: i32) {
+        let cut = if picture.h > h { (picture.h - h) / 2 } else { 0 };
+        let height = picture.h - 2 * cut;
+        self.stamp_part(picture, Rect { x: 0, y: cut, w: picture.w, h: height }, x, y + (h - height) / 2);
+    }
+
+    /// Draws only this part of a picture, with its top left corner here.
+    pub fn stamp_part(&self, picture: &Picture, part: Rect, x: i32, y: i32) {
+        self.stamp_scaled(picture, part, Rect { x, y, ..part });
+    }
+
+    /// Draws this part of a picture in this area. Each pixel of it becomes an even block, never a blur.
+    pub fn stamp_scaled(&self, picture: &Picture, part: Rect, area: Rect) {
+        assert!(part.is_small() && area.is_small());
+        if let (Some(renderer), Some(texture)) = (self.renderer(), &picture.texture) {
+            SDL_RenderCopy(renderer, texture, &part, &area);
+        }
+    }
+
+    /// A picture from 4 bytes a pixel: red, green, blue, alpha.
+    pub fn picture(&self, w: i32, h: i32, pixels: &[u8]) -> Result<Picture, String> {
+        let renderer = match self.renderer() {
+            Some(renderer) => renderer,
+            None => return Err(String::from("The window is gone")),
+        };
+        match rattleamp_picture(renderer, w, h, pixels) {
+            Some(texture) => Ok(Picture { texture: Some(texture), _sheet: self.sheet.clone(), w, h }),
+            None => Err(failure("Can't make a picture")),
+        }
+    }
+
+    /// Lets the desktop move the window when it is dragged by one of these parts of it, at most 4. Clicks
+    /// there don't become events.
+    pub fn drag_by(&self, areas: &[Rect]) {
+        if let Some(window) = self.raw() {
+            rattleamp_drag_by(window, self.role as c_int, areas);
+        }
+    }
+
+    /// Its top left corner stays where it is.
+    pub fn resize(&self, width: i32, height: i32) {
+        assert!(width >= 1 && width <= MOST_SIZE && height >= 1 && height <= MOST_SIZE);
+        if let Some(window) = self.raw() {
+            rattleamp_resize(window, width, height);
+        }
+    }
+
+    /// Sends the window just past the left edge of the screens, where nobody sees it, and says where that is. It is there
+    /// once `place` says the same.
+    ///
+    /// WSL only moves a window if one end of its title bar would still be on a screen, apart from the taskbar. It counts
+    /// 34 pixels more at the right end than there are, for a shadow. So this is not further away than it has to be, and
+    /// half way down. With a taskbar at the left it isn't moved.
+    pub fn move_out_of_sight(&self) -> (i32, i32) {
+        let (mut width, mut height) = (0, 0);
+        if let Some(window) = self.raw() {
+            SDL_GetWindowSize(window, &mut width, &mut height);
+        }
+        let to = match (0..SDL_GetNumVideoDisplays()).filter_map(screen).min_by_key(|area| area.x) {
+            Some(first) => (first.x - width - PAST_THE_EDGE, first.y + first.h / 2),
+            None => self.place(),
+        };
+        self.move_to(to);
+        to
+    }
+
+    /// Asks for the keyboard, if it shows.
+    pub fn take_keys(&self) {
+        if let Some(window) = self.raw() {
+            SDL_SetWindowInputFocus(window);
+        }
+    }
+
+    pub fn minimize(&self) {
+        if let Some(window) = self.raw() {
+            SDL_MinimizeWindow(window);
+        }
+    }
+
+    /// Puts what was drawn since the last time on the screen.
+    pub fn show(&self) {
+        let areas = self.drawn.replace(Vec::new());
+        if let (Some(window), Some(renderer)) = (self.raw(), self.renderer()) {
+            rattleamp_show(window, renderer, &areas);
+        }
+    }
+}
+
+/// Whether a place can be seen. If SDL knows of no screens, it says yes.
+pub fn on_a_screen(x: i32, y: i32) -> bool {
+    SDL_GetNumVideoDisplays() < 1 || screen_at(x, y).is_some()
+}
+
+/// The screen that this place is on.
+pub fn screen_at(x: i32, y: i32) -> Option<Rect> {
+    (0..SDL_GetNumVideoDisplays()).filter_map(screen).find(|area| area.contains(x, y))
+}
+
+fn screen(which: i32) -> Option<Rect> {
+    let mut area = Rect { x: 0, y: 0, w: 0, h: 0 };
+    if SDL_GetDisplayBounds(which, &mut area) == 0 { Some(area) } else { None }
+}
+
+/// The speakers, left and right. SDL plays what is queued on its own thread, and never calls back into Rattle.
+pub struct Speaker { device: u32 }
+
+impl Speaker {
+    pub fn open(rate: u32) -> Result<Speaker, String> {
+        // SDL takes this many frames at a time: a power of two, and at most a 40th of a second.
+        let mut samples: u16 = 128;
+        while samples as u32 * 2 <= rate / 40 {
+            samples *= 2;
+        }
+        let device = rattleamp_speakers(rate as c_int, samples);
+        if device == 0 { Err(failure("Can't use the speakers")) } else { Ok(Speaker { device }) }
+    }
+
+    pub fn pause(&self, pause: bool) {
+        SDL_PauseAudioDevice(self.device, if pause { 1 } else { 0 })
+    }
+
+    /// Forgets what is queued.
+    pub fn clear(&self) {
+        SDL_ClearQueuedAudio(self.device)
+    }
+
+    pub fn queued_bytes(&self) -> usize {
+        SDL_GetQueuedAudioSize(self.device) as usize
+    }
+
+    pub fn queue(&self, sound: &[u8]) -> Result<(), String> {
+        // SDL counts the bytes in 32 bits.
+        if sound.len() > u32::MAX as usize {
+            return Err(String::from("Can't play sound: too much at once"));
+        }
+        if SDL_QueueAudio(self.device, sound) == 0 { Ok(()) } else { Err(failure("Can't play sound")) }
+    }
+}
+
+impl Drop for Speaker {
+    fn drop(&mut self) {
+        SDL_CloseAudioDevice(self.device)
+    }
+}

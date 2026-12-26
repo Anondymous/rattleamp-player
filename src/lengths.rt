@@ -1,0 +1,46 @@
+//! Finds how long each song in the list is, one at a time, while everything else goes on.
+
+use crate::decoder::Index;
+use crate::folder::open_song;
+use crate::songs::{SongId, Songs};
+use crate::turns::Turns;
+
+struct Job { song: SongId, index: Index }
+
+pub struct Lengths {
+    job: Option<Job>,
+    turns: Turns,
+}
+
+impl Lengths {
+    pub fn new() -> Lengths {
+        Lengths { job: None, turns: Turns::new() }
+    }
+
+    /// Never waits. The songs on screen go first.
+    pub fn pump(&mut self, songs: &mut Songs, on_screen: &[usize]) {
+        if let Some(job) = &mut self.job {
+            job.index.pump();
+            if job.index.working() {
+                return;
+            }
+            // It may have been taken out of the list meanwhile.
+            if let Some(song) = songs.get_mut(job.song) {
+                song.length = job.index.seconds();
+            }
+            self.job = None;
+        }
+        if let Some(id) = self.turns.next(songs, on_screen, |song| song.measured) {
+            if let Some(song) = songs.get_mut(id) {
+                song.measured = true;
+                if let Ok(index) = open_song(song.item.path.as_path()).and_then(|file| Index::start(&file)) {
+                    self.job = Some(Job { song: id, index });
+                }
+            }
+        }
+    }
+
+    pub fn finished(&self, songs: &Songs) -> bool {
+        self.job.is_none() && self.turns.all_had(songs)
+    }
+}

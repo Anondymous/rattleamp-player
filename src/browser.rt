@@ -1,0 +1,165 @@
+//! Choosing a folder of music, to play it instead of the songs in the list or to add it to them.
+
+use std::path::PathBuf;
+
+use crate::folder::{Found, Folder, Item, everything};
+
+pub enum Row<'a> {
+    Up,
+    /// All songs in this folder, to play or to add.
+    PlayAll(usize),
+    /// The same with the folders inside it. With what went wrong, if it was tried.
+    PlayInside(Option<&'static str>),
+    Folder(&'a Item),
+    /// Only for `AddFile`.
+    Song(&'a Item),
+}
+
+/// What the folders are shown for.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Purpose {
+    /// To play one instead of the list, or to add it.
+    Play,
+    /// Only to add to the list, so that a click can't cost it.
+    AddFolder,
+    /// The same, with every song by itself too.
+    AddFile,
+}
+
+pub enum Choice {
+    /// Another folder is open now, or nothing happened. With the row to choose next.
+    Look(usize),
+    Play(Found),
+    Add(Found),
+}
+
+pub struct Browser {
+    /// It never goes above this folder.
+    root: PathBuf,
+    here: Result<Folder, String>,
+    /// Why there was nothing to play inside this folder, if it was tried.
+    problem: Option<&'static str>,
+    pub purpose: Purpose,
+}
+
+impl Browser {
+    pub fn new(root: PathBuf) -> Browser {
+        let here = Folder::read(root.as_path());
+        Browser { root, here, problem: None, purpose: Purpose::Play }
+    }
+
+    pub fn here(&self) -> &Result<Folder, String> {
+        &self.here
+    }
+
+    /// Shows the folder that was open last. It looks at it again, as it may have changed.
+    pub fn open(&mut self, purpose: Purpose) {
+        self.purpose = purpose;
+        self.problem = None;
+        let path = match &self.here {
+            Ok(folder) => folder.path.clone(),
+            Err(_) => self.root.clone(),
+        };
+        self.here = Folder::read(path.as_path());
+    }
+
+    fn at_root(&self) -> bool {
+        match &self.here {
+            Ok(folder) => folder.path == self.root,
+            Err(_) => false,
+        }
+    }
+
+    /// The rows before the folders.
+    fn first_rows(&self) -> Vec<Row<'_>> {
+        let mut rows = Vec::new();
+        if !self.at_root() {
+            rows.push(Row::Up);
+        }
+        if let Ok(folder) = &self.here {
+            if !folder.songs.is_empty() {
+                rows.push(Row::PlayAll(folder.songs.len()));
+            }
+            if !folder.folders.is_empty() {
+                rows.push(Row::PlayInside(self.problem));
+            }
+        }
+        rows
+    }
+
+    /// The row that is chosen at first. Not the one that goes back up, if there is another.
+    pub fn first_choice(&self) -> usize {
+        if !self.at_root() && self.count() > 1 { 1 } else { 0 }
+    }
+
+    fn folders(&self) -> &[Item] {
+        match &self.here {
+            Ok(folder) => &folder.folders,
+            Err(_) => &[],
+        }
+    }
+
+    /// The single songs, if it shows them.
+    fn songs(&self) -> &[Item] {
+        match &self.here {
+            Ok(folder) if self.purpose == Purpose::AddFile => &folder.songs,
+            _ => &[],
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        self.first_rows().len() + self.folders().len() + self.songs().len()
+    }
+
+    pub fn row(&self, at: usize) -> Option<Row<'_>> {
+        let first = self.first_rows();
+        if at >= first.len() {
+            let (at, folders) = (at - first.len(), self.folders());
+            return if at < folders.len() { folders.get(at).map(Row::Folder) } else { self.songs().get(at - folders.len()).map(Row::Song) };
+        }
+        first.into_iter().nth(at)
+    }
+
+    /// Does what this row says, or gives the songs to play, or to add to the list instead.
+    pub fn choose(&mut self, at: usize, add: bool) -> Choice {
+        let songs = if add || self.purpose != Purpose::Play { Choice::Add } else { Choice::Play };
+        self.problem = None;
+        let path = match (self.row(at), &self.here) {
+            (Some(Row::Folder(item)), _) => item.path.clone(),
+            (Some(Row::Song(item)), _) => return Choice::Add(Found { songs: vec![item.clone()], all: true }),
+            (Some(Row::Up), Ok(folder)) => match folder.path.as_path().parent() {
+                Some(parent) => parent.to_path_buf(),
+                None => self.root.clone(),
+            },
+            (Some(Row::Up), Err(_)) => self.root.clone(),
+            (Some(Row::PlayAll(_)), Ok(folder)) => return songs(folder.own_songs()),
+            (Some(Row::PlayInside(_)), _) => return self.inside().map_or(Choice::Look(at), songs),
+            _ => return Choice::Look(at),
+        };
+        let left = match (self.row(at), &self.here) {
+            (Some(Row::Up), Ok(folder)) => Some(folder.path.clone()),
+            _ => None,
+        };
+        self.here = Folder::read(path.as_path());
+        // One folder up, that is the one that was open before.
+        let before = self.folders().iter().position(|item| Some(&item.path) == left.as_ref());
+        Choice::Look(before.map_or(self.first_choice(), |place| self.first_rows().len() + place))
+    }
+
+    /// Everything in the folders inside this one too. None if that is nothing.
+    fn inside(&mut self) -> Option<Found> {
+        let found = match &self.here {
+            Ok(folder) => everything(folder.path.as_path()),
+            Err(_) => return None,
+        };
+        if !found.songs.is_empty() {
+            return Some(found);
+        }
+        self.problem = Some(if found.all {
+            "There is no music in these folders"
+        } else {
+            "Found no music, but there is too much to look at it all"
+        });
+        None
+    }
+}

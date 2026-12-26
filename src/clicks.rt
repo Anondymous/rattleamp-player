@@ -1,0 +1,28 @@
+//! Telling a double click on a song from two single ones.
+
+use std::time::{Duration, Instant};
+
+use crate::songs::SongId;
+
+/// The same as in Windows, unless it is changed there.
+const DOUBLE: Duration = Duration::from_millis(500);
+
+pub struct Clicks { last: Option<(SongId, Instant)> }
+
+impl Clicks {
+    pub fn new() -> Clicks {
+        Clicks { last: None }
+    }
+
+    /// This song was clicked. Says whether that makes it a double click. The next one then starts afresh.
+    pub fn doubles(&mut self, song: SongId) -> bool {
+        let double = self.last.is_some_and(|(before, at)| before == song && at.elapsed() < DOUBLE);
+        self.last = if double { None } else { Some((song, Instant::now())) };
+        double
+    }
+
+    /// Something else happened in between.
+    pub fn forget(&mut self) {
+        self.last = None;
+    }
+}

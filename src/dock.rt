@@ -1,0 +1,203 @@
+//! How the list goes with the player: under it in the same window, or in a window of its own, which can keep to one of
+//! the player's sides.
+
+use std::time::Instant;
+
+use crate::sdl::Rect;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Shown {
+    Open,
+    /// Only a bar of it, with the song that is on.
+    Bar,
+    Closed,
+}
+
+/// What decides which windows there are, and what is where in them.
+#[derive(Clone, Copy, PartialEq)]
+pub struct DockShape {
+    /// Whether the player is only a bar.
+    pub mini: bool,
+    pub list: Shown,
+    /// Whether the list has a window of its own.
+    pub apart: bool,
+    /// How many steps the list is wider and taller than at first. Each look has its own steps. It only gets
+    /// wider while it is apart.
+    pub wider: i32,
+    pub taller: i32,
+}
+
+/// The list can't get smaller than this, nor larger than these, on any screen. In the largest size of a skin that is
+/// 16,100 pixels wide. No window can be wider than MOST_SIZE in sdl.rt.
+const LEAST_TALLER: i32 = -4;
+const MOST_TALLER: i32 = 60;
+const MOST_WIDER: i32 = 150;
+/// While the list is docked under the player, it has to be pulled this far to come off, in pixels.
+pub const PULL: i32 = 24;
+/// The list docks where one of its edges is this near to the player's, about half an inch, if at least half of the shorter
+/// edge is along the other. It then goes to the exact place by itself.
+const MAGNET: i32 = 72;
+/// So long both windows have a golden edge after they have joined, in milliseconds.
+const GLOW: u128 = 450;
+/// So long after the desktop told of a move, a window has come to rest if the mouse button is up, in milliseconds. The
+/// desktop doesn't tell when a drag ends.
+const REST: u128 = 30;
+/// The same after a move of our own, or while the button is down. The desktop may still be about to tell.
+const LONG_REST: u128 = 300;
+
+/// A side of the player.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Side { Left, Right }
+
+/// How the list can be docked.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Joint { Under, Beside(Side) }
+
+impl Joint {
+    /// Where a list that is this wide goes, with the player here. At a side, their tops are level.
+    pub fn place(self, player: Rect, width: i32) -> (i32, i32) {
+        match self {
+            Joint::Under => (player.x, player.y + player.h),
+            Joint::Beside(Side::Left) => (player.x - width, player.y),
+            Joint::Beside(Side::Right) => (player.x + player.w, player.y),
+        }
+    }
+
+    /// Where the list would dock from here: at the nearest edge, if one is near enough.
+    pub fn near(player: Rect, list: Rect) -> Option<Joint> {
+        let across = lies_along((player.x, player.w), (list.x, list.w));
+        let down = lies_along((player.y, player.h), (list.y, list.h));
+        let mut best = None;
+        for (joint, gap, along) in [
+            (Joint::Under, list.y - (player.y + player.h), across),
+            (Joint::Beside(Side::Right), list.x - (player.x + player.w), down),
+            (Joint::Beside(Side::Left), player.x - (list.x + list.w), down),
+        ] {
+            let gap = gap.abs();
+            if along && gap <= MAGNET && best.is_none_or(|(_, least)| gap < least) {
+                best = Some((joint, gap));
+            }
+        }
+        best.map(|(joint, _)| joint)
+    }
+}
+
+/// Whether these two edges, each from here and this long, are next to each other for at least half of the shorter one.
+fn lies_along(one: (i32, i32), other: (i32, i32)) -> bool {
+    let shared = (one.0 + one.1).min(other.0 + other.1) - one.0.max(other.0);
+    shared * 2 >= one.1.min(other.1)
+}
+
+pub struct Dock {
+    pub shape: DockShape,
+    /// The side of the player that the list keeps to, while it is apart.
+    pub side: Option<Side>,
+    /// How the list was before mini mode.
+    pub before_mini: Shown,
+    /// Where on the screen the list's window is, or is to go.
+    pub place: (i32, i32),
+    /// When one of the windows last moved, until that has been dealt with.
+    moved: Option<Instant>,
+    /// Whether the desktop told of that move.
+    told: bool,
+    /// While the list is being pulled: where it would dock if it was let go now.
+    pub would_join: Option<Joint>,
+    /// When the windows last joined.
+    joined: Option<Instant>,
+}
+
+impl Dock {
+    pub fn new() -> Dock {
+        Dock {
+            shape: DockShape { mini: false, list: Shown::Open, apart: false, wider: 0, taller: 0 },
+            side: None,
+            before_mini: Shown::Open,
+            place: (0, 0),
+            moved: None,
+            told: false,
+            would_join: None,
+            joined: None,
+        }
+    }
+
+    /// A window was sent somewhere, or (`told`) the desktop says that one has moved.
+    pub fn has_moved(&mut self, told: bool) {
+        self.moved = Some(Instant::now());
+        self.told = told;
+    }
+
+    /// Whether the windows have moved, and have now come to rest. True only once. `is_held` finds out whether the mouse
+    /// button is down.
+    pub fn has_settled<F: FnOnce() -> bool>(&mut self, is_held: F) -> bool {
+        let rested = match self.moved {
+            Some(at) => at.elapsed().as_millis(),
+            None => return false,
+        };
+        let settled = rested >= LONG_REST || self.told && rested >= REST && !is_held();
+        if settled {
+            self.moved = None;
+        }
+        settled
+    }
+
+    /// The list's window came to rest here. If that is near one of the player's edges, it docks there.
+    pub fn land(&mut self, player: Rect, list: Rect) {
+        self.place = (list.x, list.y);
+        let joint = Joint::near(player, list);
+        self.join(joint);
+    }
+
+    /// Docks the list like this, or leaves it on its own.
+    pub fn join(&mut self, joint: Option<Joint>) {
+        let side = match joint {
+            Some(Joint::Beside(side)) => Some(side),
+            _ => None,
+        };
+        if joint == Some(Joint::Under) || side.is_some() && side != self.side {
+            self.joined = Some(Instant::now());
+        }
+        if joint == Some(Joint::Under) {
+            self.under();
+        }
+        self.side = side;
+        self.would_join = None;
+    }
+
+    /// Whether to show that the two windows belong together, or would if the list was let go.
+    pub fn glows(&self) -> bool {
+        self.would_join.is_some() || self.joined.is_some_and(|at| at.elapsed().as_millis() < GLOW)
+    }
+
+    /// Docks the list under the player, in the same window.
+    pub fn under(&mut self) {
+        self.shape.apart = false;
+        self.side = None;
+    }
+
+    /// For another look, whose steps have another size: the list stays about as much larger than at first.
+    pub fn change_steps(&mut self, before: (i32, i32), now: (i32, i32)) {
+        self.set_size(steps(self.shape.wider * before.0, now.0), steps(self.shape.taller * before.1, now.1));
+    }
+
+    /// Makes the list this many steps larger than at first, as far as it goes. It only gets wider while it is
+    /// apart.
+    pub fn resize(&mut self, wider: i32, taller: i32, most_taller: i32) {
+        let wider = if self.shape.apart { wider } else { self.shape.wider };
+        self.set_size(wider, if taller > most_taller { most_taller } else { taller });
+    }
+
+    fn set_size(&mut self, wider: i32, taller: i32) {
+        self.shape.wider = between(0, wider, MOST_WIDER);
+        self.shape.taller = between(LEAST_TALLER, taller, MOST_TALLER);
+    }
+}
+
+fn between(least: i32, value: i32, most: i32) -> i32 {
+    if value < least { least } else if value > most { most } else { value }
+}
+
+/// How many whole steps this many pixels are, to the nearest.
+pub fn steps(pixels: i32, step: i32) -> i32 {
+    let half = if pixels < 0 { -step / 2 } else { step / 2 };
+    (pixels + half) / step
+}

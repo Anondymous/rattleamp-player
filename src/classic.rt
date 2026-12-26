@@ -1,0 +1,905 @@
+//! Draws the scene with a Winamp skin. Winamp's main window is at the top and its playlist window right
+//! under it, as one window or two. All places here are in the skin's own pixels, and each of those becomes a
+//! sharp block of `scale` by `scale` pixels of the screen. The songs' names are written smoothly.
+
+use crate::controls::{Controls, Key, Sliding, Spot};
+use crate::dock::{DockShape, Shown};
+use crate::layout::{Layout, NOWHERE, ScrollBar, Slider, Stacks};
+use crate::letters::{Letter, SPACE, spell, spell_most};
+use crate::look::{self, Line};
+use crate::mix::{LOUDEST, ONE_SIDE};
+use crate::playlist::Playlist;
+use crate::menu::Stack;
+use crate::scene::{Both, ListScene, Mark, PlayerScene, PopupScene, Scene, Sign};
+use crate::sdl::{Color, Font, Picture, Rect, Window};
+use crate::skin::{self, SPECTRUM_COLORS, Skin};
+use crate::spectrum::{Shape, Spectrum};
+use crate::texts::{Side, Texts};
+use crate::view::glow;
+
+/// The first is what a skin starts with.
+pub const SCALES: [i32; 3] = [3, 4, 2];
+
+const WIDTH: i32 = 275;
+const MAIN_HEIGHT: i32 = 116;
+const LIST_TOP: i32 = 20;
+const LIST_BOTTOM: i32 = 38;
+/// The height of the pieces that the playlist's sides are made of, and how many there are at first.
+const SIDE: i32 = 29;
+const SIDES: i32 = 6;
+/// The height of the title bar, which is all that there is in mini mode.
+const MINI_HEIGHT: i32 = 14;
+/// The width of the pieces that make the playlist wider.
+const PIECE: i32 = 25;
+
+const LETTER_WIDTH: i32 = 5;
+const LETTER_HEIGHT: i32 = 6;
+const TITLE_WIDTH: i32 = 154;
+/// What comes between the end of a long title or summary and its beginning.
+const TURN_GAP: &str = "  ***  ";
+/// How long these wait before they move on by a letter.
+const TURN_EVERY: u128 = 220;
+/// The summary under the list, in letters.
+const SUMMARY_LETTERS: usize = 18;
+const SUMMARY_WIDTH: i32 = SUMMARY_LETTERS as i32 * LETTER_WIDTH;
+
+const SEEK_TRAVEL: i32 = 219;
+const VOLUME_TRAVEL: i32 = 51;
+/// This many to each side of the middle.
+const BALANCE_TRAVEL: i32 = 12;
+/// How many pictures these two sliders have, for how far they are.
+const SLIDER_LOOKS: i32 = 28;
+
+/// The first row, seen from the playlist's top.
+const ROW: Rect = Rect { x: 12, y: LIST_TOP + 3, w: 243, h: 13 };
+/// How large the songs' names are for a scale of 1.
+const ROW_FONT: i32 = 8;
+const NUMBER_RIGHT: i32 = 32;
+const NAME_LEFT: i32 = 36;
+const NAME_WIDTH: i32 = 184;
+const TURN_RIGHT: i32 = 222;
+const TURN_ROOM: i32 = 22;
+const LENGTH_RIGHT: i32 = 252;
+
+/// Where the time and the title can be. Smooth words are higher than the skin's own letters.
+const CLOCK: Rect = Rect { x: 38, y: 26, w: 61, h: 13 };
+const TITLE: Rect = Rect { x: 111, y: 24, w: TITLE_WIDTH, h: 12 };
+const SPECTRUM: Rect = Rect { x: 24, y: 43, w: 76, h: 16 };
+const BAR_EVERY: i32 = 4;
+const BAR_WIDTH: i32 = 3;
+const BARS: usize = 19;
+/// In the skin's list of colors for the spectrum: the bars from top to bottom, and the peaks.
+const BAR_COLORS: usize = 2;
+const PEAK_COLOR: usize = 23;
+/// The wave's colors, for each row from top to bottom: the first of them in the middle.
+const WAVE_COLORS: [usize; 16] = [22, 22, 21, 21, 20, 20, 19, 18, 18, 19, 20, 20, 21, 21, 22, 22];
+
+/// A part of one of the skin's pictures.
+const fn sprite(picture: Rect, x: i32, y: i32, w: i32, h: i32) -> Rect {
+    Rect { x: picture.x + x, y: picture.y + y, w, h }
+}
+
+const fn at(x: i32, y: i32, w: i32, h: i32) -> Rect {
+    Rect { x, y, w, h }
+}
+
+/// A key with a picture of its own: where it is, and what it looks like up and pressed.
+struct Button { key: Key, area: Rect, up: Rect, down: Rect }
+
+const fn small(key: Key, x: i32, from: i32) -> Button {
+    Button { key, area: at(x, 3, 9, 9), up: sprite(skin::TITLE_BAR, from, 0, 9, 9), down: sprite(skin::TITLE_BAR, from, 9, 9, 9) }
+}
+
+const fn big(key: Key, x: i32, from: i32, w: i32) -> Button {
+    Button { key, area: at(x, 88, w, 18), up: sprite(skin::KEYS, from, 0, w, 18), down: sprite(skin::KEYS, from, 18, w, 18) }
+}
+
+/// The keys in the title bar, which are also there in mini mode.
+const TITLE_BUTTONS: [Button; 3] = [small(Key::Skins, 6, 0), small(Key::Minimize, 244, 9), small(Key::Close, 264, 18)];
+const MINI_BUTTON: Button = Button {
+    key: Key::Mini, area: at(254, 3, 9, 9), up: sprite(skin::TITLE_BAR, 0, 18, 9, 9), down: sprite(skin::TITLE_BAR, 9, 18, 9, 9),
+};
+/// The same in mini mode.
+const WHOLE_BUTTON: Button = Button { up: sprite(skin::TITLE_BAR, 0, 27, 9, 9), down: sprite(skin::TITLE_BAR, 9, 27, 9, 9), ..MINI_BUTTON };
+
+const BUTTONS: [Button; 6] = [
+    big(Key::Previous, 16, 0, 23),
+    big(Key::PlayAgain, 39, 23, 23),
+    big(Key::Pause, 62, 46, 23),
+    big(Key::Stop, 85, 69, 23),
+    big(Key::Next, 108, 92, 22),
+    Button { key: Key::Folder, area: at(136, 89, 22, 16), up: sprite(skin::KEYS, 114, 0, 22, 16), down: sprite(skin::KEYS, 114, 16, 22, 16) },
+];
+
+const SHUFFLE: Rect = at(164, 89, 47, 15);
+const REPEAT: Rect = at(210, 89, 28, 15);
+/// Winamp's switch for its equalizer.
+const EVEN: Rect = at(219, 58, 23, 12);
+/// The "D" at the left, for the size.
+const SIZE: Rect = at(10, 47, 8, 8);
+/// Winamp's switch for the playlist.
+const LIST_SWITCH: Rect = at(242, 58, 23, 12);
+/// Keys that the skin paints as part of something larger, seen from the playlist's bottom part: "Add",
+/// "Rem", "Sel" and "Misc" at its left, and "List" and the row of small signs at its right.
+const PAINTED_LEFT: [(Key, Rect); 4] = [
+    (Key::Stack(Stack::Add), at(14, 8, 22, 18)), (Key::Stack(Stack::Remove), at(43, 8, 22, 18)), (Key::Stack(Stack::Select), at(72, 8, 22, 18)), (Key::Stack(Stack::Misc), at(101, 8, 22, 18)),
+];
+const PAINTED_RIGHT: [(Key, Rect); 7] = [
+    (Key::Stack(Stack::List), at(231, 8, 22, 18)),
+    (Key::Previous, at(128, 22, 10, 10)),
+    (Key::PlayAgain, at(138, 22, 10, 10)),
+    (Key::Pause, at(148, 22, 10, 10)),
+    (Key::Stop, at(158, 22, 10, 10)),
+    (Key::Next, at(168, 22, 10, 10)),
+    (Key::Folder, at(178, 22, 10, 10)),
+];
+/// The pictures of the keys that these open: how far right they are, each one's height in the picture from the top
+/// one down, and how far right the bar beside them is.
+const STACKS: [(Stack, i32, &[i32], i32); 5] = [
+    (Stack::Add, 0, &[130, 149], 48),
+    (Stack::Remove, 54, &[168, 111, 130, 149], 100),
+    (Stack::Select, 104, &[111, 130, 149], 150),
+    (Stack::Misc, 154, &[111, 130, 149], 200),
+    (Stack::List, 204, &[111, 130, 149], 250),
+];
+/// How much further right the same is while the mouse is on it.
+const STACK_DOWN: i32 = 23;
+const STACK_KEY: Rect = at(0, 0, 22, 18);
+/// The bar beside them, and where all these start.
+const STACK_BAR: i32 = 3;
+const STACK_TOP: i32 = 111;
+const FLY_WIDTH: i32 = 150;
+const FLY_ROW: i32 = 14;
+/// How far the words in it are from its sides.
+const FLY_IN: i32 = 4;
+/// The playlist's own two keys, seen from its top right corner: where they are, and what they look like
+/// pressed. The second one is for going back from a bar.
+const LIST_CLOSE: Rect = at(-11, 3, 9, 9);
+const LIST_BAR: Rect = at(-21, 3, 9, 9);
+const LIST_CLOSE_DOWN: Rect = sprite(skin::LIST, 52, 42, 9, 9);
+const LIST_BAR_DOWN: Rect = sprite(skin::LIST, 62, 42, 9, 9);
+const LIST_WHOLE_DOWN: Rect = sprite(skin::LIST, 150, 42, 9, 9);
+/// The corner that makes the playlist larger.
+const GRIP: i32 = 20;
+/// The keys that are painted in the title bar of mini mode.
+const MINI_PAINTED: [(Key, Rect); 6] = [
+    (Key::Previous, at(169, 2, 7, 10)),
+    (Key::PlayAgain, at(176, 2, 10, 10)),
+    (Key::Pause, at(186, 2, 9, 10)),
+    (Key::Stop, at(195, 2, 9, 10)),
+    (Key::Next, at(204, 2, 10, 10)),
+    (Key::Folder, at(215, 2, 10, 10)),
+];
+const MINI_SEEK: Rect = at(226, 4, 17, 7);
+const MINI_SEEK_KNOB: i32 = 3;
+const MINI_SEEK_TRAVEL: i32 = 14;
+const VOLUME: Rect = at(107, 57, 68, 13);
+const BALANCE: Rect = at(177, 57, 38, 13);
+const SEEK: Rect = at(16, 72, 248, 10);
+const SEEK_KNOB: i32 = 29;
+const VOLUME_KNOB: i32 = 14;
+/// How much of the chosen song's color is behind a queued one.
+const QUEUED_PART: f64 = 0.35;
+/// Where the scroll bar is, seen from the playlist's top, and its width.
+const SCROLL: Rect = at(260, LIST_TOP, 8, 0);
+const SCROLL_KNOB: i32 = 18;
+
+fn scaled(area: Rect, scale: i32) -> Rect {
+    Rect { x: area.x * scale, y: area.y * scale, w: area.w * scale, h: area.h * scale }
+}
+
+/// `steps` is how far the knob goes, in pixels of the skin.
+fn slider(area: Rect, knob: i32, steps: i32, scale: i32) -> Slider {
+    let from = (area.x + knob / 2) * scale;
+    Slider { area: scaled(area, scale), from, to: from + steps * scale, steps }
+}
+
+/// Where the playlist's parts are, in the skin's own pixels.
+struct ListPlaces {
+    /// All of it. Empty while it is closed.
+    area: Rect,
+    /// How many pieces its sides are made of.
+    sides: i32,
+    /// How much wider it is than at first.
+    wider: i32,
+    /// Where its bottom part starts.
+    bottom: i32,
+    row: Rect,
+    rows: usize,
+    scroll: Rect,
+}
+
+impl ListPlaces {
+    fn new(shape: &DockShape) -> ListPlaces {
+        let top = if shape.mini { MINI_HEIGHT } else { MAIN_HEIGHT };
+        let wider = if shape.apart { shape.wider * PIECE } else { 0 };
+        let sides = if shape.list == Shown::Open { SIDES + shape.taller } else { 0 };
+        let sides = if sides < 0 { 0 } else { sides };
+        let bottom = top + LIST_TOP + sides * SIDE;
+        let h = match shape.list {
+            Shown::Open => bottom + LIST_BOTTOM - top,
+            Shown::Bar => MINI_HEIGHT,
+            Shown::Closed => 0,
+        };
+        ListPlaces {
+            area: at(0, top, WIDTH + wider, h),
+            sides,
+            wider,
+            bottom,
+            row: at(ROW.x, top + ROW.y, ROW.w + wider, ROW.h),
+            // As much space is left under them as above. Without sides there are none.
+            rows: if sides > 0 { ((sides * SIDE - 2 * (ROW.y - LIST_TOP)) / ROW.h) as usize } else { 0 },
+            scroll: at(SCROLL.x + wider, top + SCROLL.y, SCROLL.w, sides * SIDE),
+        }
+    }
+
+    /// A place that is given from the top right corner.
+    fn from_right(&self, area: Rect) -> Rect {
+        Rect { x: self.area.x + self.area.w + area.x, y: self.area.y + area.y, ..area }
+    }
+}
+
+pub fn layout(scale: i32, shape: &DockShape) -> Layout {
+    let list = ListPlaces::new(shape);
+    let mut keys = Vec::new();
+    if shape.list != Shown::Closed {
+        keys.push((Key::ListClose, list.from_right(LIST_CLOSE)));
+        keys.push((Key::ListBar, list.from_right(LIST_BAR)));
+    }
+    let mut handles = Vec::new();
+    if shape.list == Shown::Open {
+        for (key, area) in PAINTED_LEFT {
+            keys.push((key, Rect { y: list.bottom + area.y, ..area }));
+        }
+        for (key, area) in PAINTED_RIGHT {
+            keys.push((key, Rect { x: area.x + list.wider, y: list.bottom + area.y, ..area }));
+        }
+        handles.push(Rect { w: list.area.w - 22, h: LIST_TOP, ..list.area });
+    } else {
+        handles.push(Rect { w: list.area.w - 22, ..list.area });
+    }
+    for button in TITLE_BUTTONS.iter().chain([if shape.mini { &WHOLE_BUTTON } else { &MINI_BUTTON }]) {
+        keys.push((button.key, button.area));
+    }
+    if shape.mini {
+        keys.extend_from_slice(&MINI_PAINTED);
+    } else {
+        for button in &BUTTONS {
+            keys.push((button.key, button.area));
+        }
+        keys.extend_from_slice(&[
+            (Key::Shuffle, SHUFFLE), (Key::Repeat, REPEAT), (Key::Even, EVEN), (Key::ListSwitch, LIST_SWITCH), (Key::Size, SIZE),
+        ]);
+    }
+    let corner = Rect { x: list.area.w - GRIP, y: list.area.y + list.area.h - GRIP, w: GRIP, h: GRIP };
+    let common = Layout {
+        player: scaled(at(0, 0, WIDTH, list.area.y), scale),
+        list: scaled(list.area, scale),
+        // Between the menu key and the other two.
+        title_bar: scaled(at(16, 0, 227, 14), scale),
+        handles: handles.iter().map(|area| scaled(*area, scale)).collect(),
+        grip: if shape.list == Shown::Open { scaled(corner, scale) } else { NOWHERE },
+        step: (PIECE * scale, SIDE * scale),
+        // The lowest item covers the key, as in Winamp.
+        stacks: Stacks {
+            first: 0,
+            every: STACK_KEY.h * scale,
+            height: STACK_KEY.h * scale,
+            fly_apart: scale,
+            fly_width: FLY_WIDTH * scale,
+            fly_row: FLY_ROW * scale,
+        },
+        keys: keys.iter().map(|(key, area)| (*key, scaled(*area, scale))).collect(),
+        clock: scaled(at(39, 26, 59, 13), scale),
+        seek: slider(SEEK, SEEK_KNOB, SEEK_TRAVEL, scale),
+        volume: slider(VOLUME, VOLUME_KNOB, VOLUME_TRAVEL, scale),
+        balance: slider(BALANCE, VOLUME_KNOB, BALANCE_TRAVEL * 2, scale),
+        row: scaled(list.row, scale),
+        rows: list.rows,
+        add_from: (LENGTH_RIGHT + list.wider - 28) * scale,
+        scroll: if list.sides > 0 {
+            Some(ScrollBar { area: scaled(list.scroll, scale), knob: SCROLL_KNOB * scale, steps: list.scroll.h - SCROLL_KNOB })
+        } else {
+            None
+        },
+        bars: BARS,
+        blocks: SPECTRUM.h,
+        picture: scaled(SPECTRUM, scale),
+        wave: SPECTRUM.w as usize,
+        wave_steps: SPECTRUM.h,
+    };
+    if !shape.mini {
+        return common;
+    }
+    // Only the title bar, with the time and small keys. Winamp calls this "windowshade".
+    Layout {
+        title_bar: scaled(at(16, 0, 110, MINI_HEIGHT), scale),
+        clock: scaled(at(127, 2, 30, 10), scale),
+        seek: slider(MINI_SEEK, MINI_SEEK_KNOB, MINI_SEEK_TRAVEL, scale),
+        volume: Slider::none(),
+        balance: Slider::none(),
+        bars: 0,
+        picture: NOWHERE,
+        wave: 0,
+        ..common
+    }
+}
+
+#[derive(Clone, PartialEq)]
+enum Title {
+    /// In the skin's own letters: the part that shows now.
+    Letters(Vec<Letter>),
+    /// The skin lacks some of its letters.
+    Smooth(String),
+}
+
+/// What only a skin shows, besides the scene, in the same two parts.
+#[derive(PartialEq)]
+pub struct Extras { pub player: PlayerExtras, pub list: ListExtras }
+
+/// The four digits, and whether a minus goes before them. None when there is no time to show.
+type Clock = Option<(bool, [i32; 4])>;
+
+#[derive(PartialEq)]
+pub struct PlayerExtras {
+    title: Title,
+    clock: Clock,
+    volume_look: i32,
+    balance_look: i32,
+    peaks: Vec<i32>,
+}
+
+#[derive(PartialEq)]
+pub struct ListExtras {
+    clock: Clock,
+    /// The part of the summary that shows now. Empty while the list isn't open.
+    summary: Vec<Letter>,
+}
+
+impl Extras {
+    /// `summary_since` is how long the summary has been the same, in milliseconds. A long one starts at its beginning.
+    pub fn now(playlist: &Playlist, controls: &Controls, spectrum: &Spectrum, scene: &Scene, summary_since: u128) -> Extras {
+        let (player, both) = (&scene.player, &scene.both);
+        let (seconds, minus) = player.clock;
+        // A paused clock blinks.
+        let hidden = both.state == Sign::Stopped || (both.state == Sign::Paused && controls.paused.elapsed().as_secs() % 2 == 1);
+        let clock = if hidden { None } else { Some((minus, digits(seconds))) };
+        let player = PlayerExtras {
+            title: match spell(&player.headline) {
+                Some(letters) => Title::Letters(turned(letters, scene.since, TITLE_WIDTH)),
+                None => Title::Smooth(player.headline.clone()),
+            },
+            clock,
+            volume_look: look_of(playlist.volume() as i32, LOUDEST as i32),
+            balance_look: look_of(player.balance.abs(), ONE_SIDE),
+            peaks: spectrum.peaks.clone(),
+        };
+        let mut summary = if controls.dock.shape.list == Shown::Open { spell_most(&scene.list.summary) } else { Vec::new() };
+        if summary.len() > SUMMARY_LETTERS {
+            summary = spell_most(&scene.list.summary.replace("First ", "").replace(" songs", ""));
+        }
+        Extras { player, list: ListExtras { clock, summary: turned(summary, summary_since, SUMMARY_WIDTH) } }
+    }
+}
+
+/// Which of a slider's pictures shows this value.
+fn look_of(value: i32, most: i32) -> i32 {
+    (value * (SLIDER_LOOKS - 1) + most / 2) / most
+}
+
+/// The part of a text that shows in this width after so many milliseconds. One that fits stays still. The last letter can
+/// show in part.
+fn turned(mut letters: Vec<Letter>, since: u128, width: i32) -> Vec<Letter> {
+    if letters.len() as i32 * LETTER_WIDTH <= width {
+        return letters;
+    }
+    letters.append(&mut spell_most(TURN_GAP));
+    let by = (since / TURN_EVERY) as usize;
+    let mut shown = Vec::new();
+    for i in 0..((width + LETTER_WIDTH - 1) / LETTER_WIDTH) as usize {
+        shown.push(letters[(by + i) % letters.len()]);
+    }
+    shown
+}
+
+/// There is only room for two digits of minutes, so 100 minutes show as 0.
+fn digits(seconds: u64) -> [i32; 4] {
+    let (minutes, seconds) = ((seconds / 60 % 100) as i32, (seconds % 60) as i32);
+    [minutes / 10, minutes % 10, seconds / 10, seconds % 10]
+}
+
+/// A skin in one window. If the playlist has a window of its own, that has another one of these.
+pub struct Classic {
+    scale: i32,
+    shape: DockShape,
+    places: ListPlaces,
+    sheet: Picture,
+    /// Behind the spectrum: a field of dots.
+    dots: Picture,
+    texts: Texts,
+    text: Color,
+    current: Color,
+    /// Behind the songs that are in the queue: a little of the chosen one's.
+    queued: Color,
+    background: Color,
+    chosen: Color,
+    spectrum: [Color; SPECTRUM_COLORS],
+    letters: Color,
+    new_digits: bool,
+    seek_knob: bool,
+    volume_knob: bool,
+    balance_knob: bool,
+    drawn_player: Option<(PlayerScene, PlayerExtras, Both)>,
+    drawn_list: Option<(ListScene, ListExtras, Both)>,
+}
+
+impl Classic {
+    /// `folder` holds the fonts.
+    pub fn new(window: &Window, folder: &str, skin: &Skin, scale: i32, shape: &DockShape) -> Result<Classic, String> {
+        let font = Font::open(window, &format!("{}/{}", folder, look::SEMI_BOLD), ROW_FONT * scale)?;
+        let mut dots = Vec::new();
+        for y in 0..SPECTRUM.h {
+            for x in 0..SPECTRUM.w {
+                let color = skin.spectrum[if x % 2 == 0 && y % 2 == 0 { 1 } else { 0 }];
+                dots.extend_from_slice(&[color.r, color.g, color.b, 255]);
+            }
+        }
+        Ok(Classic {
+            scale,
+            shape: *shape,
+            places: ListPlaces::new(shape),
+            sheet: window.picture(skin::SHEET_WIDTH, skin::SHEET_HEIGHT, &skin.pixels)?,
+            dots: window.picture(SPECTRUM.w, SPECTRUM.h, &dots)?,
+            texts: Texts::new(vec![font]),
+            text: skin.text,
+            current: skin.current,
+            queued: look::blend(skin.background, skin.chosen, QUEUED_PART),
+            background: skin.background,
+            chosen: skin.chosen,
+            spectrum: skin.spectrum,
+            letters: skin.letters,
+            new_digits: skin.new_digits,
+            seek_knob: skin.seek_knob,
+            volume_knob: skin.volume_knob,
+            balance_knob: skin.balance_knob,
+            drawn_player: None,
+            drawn_list: None,
+        })
+    }
+
+    pub fn set_shape(&mut self, shape: &DockShape) {
+        self.shape = *shape;
+        self.places = ListPlaces::new(shape);
+        self.texts.keep_for(self.places.rows);
+        self.forget();
+    }
+
+    /// Makes the next `draw` draw, even if nothing has changed.
+    pub fn forget(&mut self) {
+        self.drawn_player = None;
+        self.drawn_list = None;
+    }
+
+    /// Draws the parts that are given, if they have changed.
+    pub fn draw(
+        &mut self, window: &Window, layout: &Layout, player: Option<(PlayerScene, PlayerExtras)>, list: Option<(ListScene, ListExtras)>, both: Both,
+    ) {
+        // The playlist's own window starts where the playlist does.
+        let top = if player.is_some() { 0 } else { layout.list.y };
+        let mut new = false;
+        if let Some((scene, extras)) = player {
+            let player = (scene, extras, both);
+            for area in self.changed(layout, &player) {
+                window.draw_in(area, top);
+                if self.shape.mini {
+                    self.mini_part(window, &player.0, &both, &player.1);
+                } else {
+                    self.main_part(window, &player.0, &both, &player.1);
+                }
+                if both.glows {
+                    glow(window, layout.player);
+                }
+                new = true;
+            }
+            self.drawn_player = Some(player);
+        }
+        if let Some((scene, extras)) = list {
+            let list = (scene, extras, both);
+            if let Some(area) = self.list_changed(layout, &list) {
+                window.draw_in(area, top);
+                if self.shape.list == Shown::Open {
+                    self.list_part(window, layout, &list.0, &both, &list.1);
+                } else {
+                    self.list_bar(window, &list.0, &both);
+                }
+                if both.glows {
+                    glow(window, layout.list);
+                }
+                new = true;
+            }
+            self.drawn_list = Some(list);
+        }
+        if new {
+            window.show();
+        }
+    }
+
+    /// The part of the playlist to draw again, if any. A long summary moves a few times a second, and is only small.
+    fn list_changed(&mut self, layout: &Layout, now: &(ListScene, ListExtras, Both)) -> Option<Rect> {
+        if self.shape.list == Shown::Closed {
+            return None;
+        }
+        let (scene, mut extras, both) = match self.drawn_list.take() {
+            Some(before) if before == *now => return None,
+            Some(before) => before,
+            None => return Some(layout.list),
+        };
+        extras.summary = now.1.summary.clone();
+        let only_that = scene == now.0 && extras == now.1 && both == now.2;
+        let (x, y) = self.summary_place();
+        Some(if only_that { scaled(Rect { x, y, w: SUMMARY_WIDTH, h: LETTER_HEIGHT }, self.scale) } else { layout.list })
+    }
+
+    /// Where the summary under the list starts, in the skin's pixels.
+    fn summary_place(&self) -> (i32, i32) {
+        (132 + self.places.wider, self.places.bottom + 10)
+    }
+
+    /// The parts of the player to draw again. While a song plays only small ones change, many times a second.
+    fn changed(&mut self, layout: &Layout, now: &(PlayerScene, PlayerExtras, Both)) -> Vec<Rect> {
+        let (mut scene, mut extras, both) = match self.drawn_player.take() {
+            Some(before) if before == *now => return Vec::new(),
+            Some(before) if !self.shape.mini => before,
+            _ => return vec![layout.player],
+        };
+        let mut areas = Vec::new();
+        if scene.bars != now.0.bars || scene.wave != now.0.wave || extras.peaks != now.1.peaks {
+            areas.push(scaled(SPECTRUM, self.scale));
+        }
+        if extras.clock != now.1.clock {
+            areas.push(scaled(CLOCK, self.scale));
+        }
+        if extras.title != now.1.title {
+            areas.push(scaled(TITLE, self.scale));
+        }
+        if scene.seek_step != now.0.seek_step {
+            areas.push(scaled(SEEK, self.scale));
+        }
+        // Those were the only things that may differ. If anything else does, all of it is drawn.
+        scene.bars = now.0.bars.clone();
+        scene.wave = now.0.wave.clone();
+        scene.time = now.0.time.clone();
+        scene.clock = now.0.clock;
+        scene.headline = now.0.headline.clone();
+        scene.seek_step = now.0.seek_step;
+        extras.peaks = now.1.peaks.clone();
+        extras.clock = now.1.clock;
+        extras.title = now.1.title.clone();
+        if scene == now.0 && extras == now.1 && both == now.2 { areas } else { vec![layout.player] }
+    }
+
+    fn put(&self, window: &Window, sprite: Rect, x: i32, y: i32) {
+        window.stamp_scaled(&self.sheet, sprite, scaled(Rect { x, y, ..sprite }, self.scale));
+    }
+
+    fn fill(&self, window: &Window, area: Rect, color: Color) {
+        window.fill(scaled(area, self.scale), color);
+    }
+
+    /// Writes with the skin's letters, in at most this width.
+    fn write(&self, window: &Window, letters: &[Letter], x: i32, y: i32, width: i32) {
+        let mut done = 0;
+        for letter in letters {
+            let left = width - done;
+            if left <= 0 {
+                return;
+            }
+            let part = sprite(
+                skin::LETTERS, letter.place * LETTER_WIDTH, letter.row * LETTER_HEIGHT,
+                if left < LETTER_WIDTH { left } else { LETTER_WIDTH }, LETTER_HEIGHT,
+            );
+            self.put(window, part, x + done, y);
+            done += LETTER_WIDTH;
+        }
+    }
+
+    fn buttons<'a, I: Iterator<Item = &'a Button>>(&self, window: &Window, both: &Both, buttons: I) {
+        for button in buttons {
+            let look = if both.pressed == Some(button.key) { button.down } else { button.up };
+            self.put(window, look, button.area.x, button.area.y);
+        }
+    }
+
+    fn mini_part(&self, window: &Window, scene: &PlayerScene, both: &Both, extras: &PlayerExtras) {
+        self.put(window, sprite(skin::TITLE_BAR, 27, 29, WIDTH, MINI_HEIGHT), 0, 0);
+        self.buttons(window, both, TITLE_BUTTONS.iter().chain([&WHOLE_BUTTON]));
+        self.small_clock(window, extras.clock, 127, 4);
+        self.put(window, sprite(skin::TITLE_BAR, 0, 36, MINI_SEEK.w, MINI_SEEK.h), MINI_SEEK.x, MINI_SEEK.y);
+        if both.state != Sign::Stopped {
+            // The knob has another look near each end.
+            let look = if scene.seek_step < 5 { 17 } else if scene.seek_step < 10 { 20 } else { 23 };
+            let knob = sprite(skin::TITLE_BAR, look, 36, MINI_SEEK_KNOB, MINI_SEEK.h);
+            self.put(window, knob, MINI_SEEK.x + scene.seek_step, MINI_SEEK.y);
+        }
+    }
+
+    /// The time in the skin's letters. Its colon is part of the skin's picture.
+    fn small_clock(&self, window: &Window, clock: Clock, x: i32, y: i32) {
+        if let Some((minus, digits)) = clock {
+            let mut words = vec![if minus { Letter { row: 1, place: 15 } } else { SPACE }];
+            for digit in digits {
+                words.push(Letter { row: 1, place: digit });
+            }
+            for (letter, at) in words.into_iter().zip([1, 7, 12, 20, 25]) {
+                self.write(window, &[letter], x + at, y, LETTER_WIDTH);
+            }
+        }
+    }
+
+    fn main_part(&mut self, window: &Window, scene: &PlayerScene, both: &Both, extras: &PlayerExtras) {
+        self.put(window, skin::MAIN, 0, 0);
+        self.put(window, sprite(skin::TITLE_BAR, 27, 0, WIDTH, 14), 0, 0);
+        self.put(window, sprite(skin::TITLE_BAR, 304, 0, 8, 43), 10, 22);
+        self.buttons(window, both, TITLE_BUTTONS.iter().chain([&MINI_BUTTON]).chain(&BUTTONS));
+        if both.pressed == Some(Key::Size) {
+            self.put(window, sprite(skin::TITLE_BAR, 328, 69, 8, 8), SIZE.x, SIZE.y);
+        }
+        for (key, on, area, from) in [(Key::Shuffle, both.shuffle, SHUFFLE, 28), (Key::Repeat, both.repeat, REPEAT, 0)] {
+            let look = if on { 30 } else { 0 } + if both.pressed == Some(key) { 15 } else { 0 };
+            self.put(window, sprite(skin::SWITCHES, from, look, area.w, area.h), area.x, area.y);
+        }
+        // The switch for the equalizer, which there is not, is for even volume.
+        let (left, look) = (if both.pressed == Some(Key::Even) { 46 } else { 0 }, if scene.even { 73 } else { 61 });
+        self.put(window, sprite(skin::SWITCHES, left, look, EVEN.w, EVEN.h), EVEN.x, EVEN.y);
+        let left = if both.pressed == Some(Key::ListSwitch) { 69 } else { 23 };
+        let look = if self.shape.list != Shown::Closed { 73 } else { 61 };
+        self.put(window, sprite(skin::SWITCHES, left, look, LIST_SWITCH.w, LIST_SWITCH.h), LIST_SWITCH.x, LIST_SWITCH.y);
+
+        let sign = match both.state {
+            Sign::Playing => 0,
+            Sign::Paused => 9,
+            Sign::Stopped => 18,
+        };
+        self.put(window, sprite(skin::STATE, sign, 0, 9, 9), 26, 28);
+        if both.state == Sign::Playing {
+            self.put(window, sprite(skin::STATE, 39, 0, 3, 9), 24, 28);
+        }
+        if let Some((minus, digits)) = extras.clock {
+            for (digit, x) in digits.into_iter().zip([48, 60, 78, 90]) {
+                self.put(window, sprite(skin::DIGITS, digit * 9, 0, 9, 13), x, 26);
+            }
+            match (minus, self.new_digits) {
+                (true, true) => self.put(window, sprite(skin::DIGITS, 99, 0, 9, 13), 38, 26),
+                // The dash in the middle of the 2.
+                (true, false) => self.put(window, sprite(skin::DIGITS, 20, 6, 5, 1), 38, 32),
+                (false, _) => {}
+            }
+        }
+        self.title(window, &extras.title);
+        let kind = scene.kind.as_ref();
+        self.number(window, kind.and_then(|kind| kind.kilobits), 3, 111);
+        self.number(window, kind.map(|kind| kind.kilohertz), 2, 156);
+        let channels = kind.map(|kind| kind.channels);
+        self.put(window, sprite(skin::CHANNELS, 29, if channels == Some(1) { 0 } else { 12 }, 27, 12), 212, 41);
+        self.put(window, sprite(skin::CHANNELS, 0, if channels == Some(2) { 0 } else { 12 }, 29, 12), 239, 41);
+        if both.state != Sign::Stopped {
+            match scene.shape {
+                Shape::Bars => self.bars(window, scene, extras),
+                Shape::Wave => self.wave(window, scene),
+                Shape::Off => {}
+            }
+        }
+
+        self.put(window, sprite(skin::VOLUME, 0, extras.volume_look * 15, VOLUME.w, VOLUME.h), VOLUME.x, VOLUME.y);
+        self.put(window, sprite(skin::BALANCE, 9, extras.balance_look * 15, BALANCE.w, BALANCE.h), BALANCE.x, BALANCE.y);
+        if self.volume_knob {
+            let look = if both.sliding == Some(Sliding::Volume) { 0 } else { 15 };
+            self.put(window, sprite(skin::VOLUME, look, 422, VOLUME_KNOB, 11), VOLUME.x + scene.volume_step, VOLUME.y + 1);
+        }
+        if self.balance_knob {
+            let look = if both.sliding == Some(Sliding::Balance) { 0 } else { 15 };
+            self.put(window, sprite(skin::BALANCE, look, 422, VOLUME_KNOB, 11), BALANCE.x + scene.balance_step, BALANCE.y + 1);
+        }
+        self.put(window, sprite(skin::SEEK, 0, 0, SEEK.w, SEEK.h), SEEK.x, SEEK.y);
+        if both.state != Sign::Stopped && self.seek_knob {
+            let look = if both.sliding == Some(Sliding::Seek) { 278 } else { 248 };
+            self.put(window, sprite(skin::SEEK, look, 0, SEEK_KNOB, SEEK.h), SEEK.x + scene.seek_step, SEEK.y);
+        }
+    }
+
+    fn title(&mut self, window: &Window, title: &Title) {
+        match title {
+            Title::Letters(letters) => self.write(window, letters, 111, 27, TITLE_WIDTH),
+            Title::Smooth(words) => {
+                let words = self.texts.fit(0, words, TITLE_WIDTH * self.scale);
+                let line = Line { x: 111 * self.scale, y: 24 * self.scale, h: 12 * self.scale };
+                self.texts.draw(window, 0, self.letters, Side::Left, line, &words);
+            }
+        }
+    }
+
+    /// A number in the skin's letters, with spaces before it. 1000 and more don't fit.
+    fn number(&self, window: &Window, number: Option<u32>, places: usize, x: i32) {
+        if let Some(number) = number {
+            let most = if places == 3 { 999 } else { 99 };
+            let mut words = format!("{}", if number > most { most } else { number });
+            while words.len() < places {
+                words = format!(" {}", words);
+            }
+            self.write(window, &spell_most(&words), x, 43, places as i32 * LETTER_WIDTH);
+        }
+    }
+
+    fn dots(&self, window: &Window) {
+        window.stamp_scaled(&self.dots, at(0, 0, SPECTRUM.w, SPECTRUM.h), scaled(SPECTRUM, self.scale));
+    }
+
+    /// One point in each column. Where it goes up or down, the line reaches almost to the point before.
+    fn wave(&self, window: &Window, scene: &PlayerScene) {
+        self.dots(window);
+        let mut x = SPECTRUM.x;
+        let mut before = scene.wave.first().copied().unwrap_or(0);
+        for row in &scene.wave {
+            let (first, last) = if before < *row { (before + 1, *row) } else if before > *row { (*row, before - 1) } else { (*row, *row) };
+            for y in first..last + 1 {
+                self.fill(window, at(x, SPECTRUM.y + y, 1, 1), self.spectrum[WAVE_COLORS[y as usize]]);
+            }
+            before = *row;
+            x += 1;
+        }
+    }
+
+    fn bars(&self, window: &Window, scene: &PlayerScene, extras: &PlayerExtras) {
+        self.dots(window);
+        let bottom = SPECTRUM.y + SPECTRUM.h;
+        let mut x = SPECTRUM.x;
+        for (bar, peak) in scene.bars.iter().zip(&extras.peaks) {
+            for block in 0..SPECTRUM.h {
+                if block < *bar {
+                    let color = self.spectrum[BAR_COLORS + (SPECTRUM.h - 1 - block) as usize];
+                    self.fill(window, at(x, bottom - 1 - block, BAR_WIDTH, 1), color);
+                }
+            }
+            if *peak > 0 && *peak <= SPECTRUM.h {
+                self.fill(window, at(x, bottom - *peak, BAR_WIDTH, 1), self.spectrum[PEAK_COLOR]);
+            }
+            x += BAR_EVERY;
+        }
+    }
+
+    fn list_part(&mut self, window: &Window, layout: &Layout, scene: &ListScene, both: &Both, extras: &ListExtras) {
+        let list = |x: i32, y: i32, w: i32, h: i32| sprite(skin::LIST, x, y, w, h);
+        let (top, width, bottom) = (self.places.area.y, self.places.area.w, self.places.bottom);
+        // The top: the title in the middle, and pieces from there to the corners. The last ones are cut.
+        let title = (width - 100) / 2;
+        let mut x = title;
+        while x > PIECE {
+            let w = if x - PIECE < PIECE { x - PIECE } else { PIECE };
+            x -= w;
+            self.put(window, list(127 + PIECE - w, 0, w, LIST_TOP), x, top);
+        }
+        self.across(window, list(127, 0, PIECE, LIST_TOP), title + 100, width - PIECE, top);
+        self.put(window, list(0, 0, PIECE, LIST_TOP), 0, top);
+        self.put(window, list(26, 0, 100, LIST_TOP), title, top);
+        self.put(window, list(153, 0, PIECE, LIST_TOP), width - PIECE, top);
+        for i in 0..self.places.sides {
+            let y = top + LIST_TOP + i * SIDE;
+            self.put(window, list(0, 42, 12, SIDE), 0, y);
+            self.put(window, list(31, 42, 20, SIDE), width - 20, y);
+        }
+        let look = if both.sliding == Some(Sliding::Scroll) { 61 } else { 52 };
+        self.put(window, list(look, 53, SCROLL.w, SCROLL_KNOB), self.places.scroll.x, self.places.scroll.y + scene.scroll_step);
+        self.put(window, list(0, 72, 125, LIST_BOTTOM), 0, bottom);
+        self.across(window, list(179, 0, PIECE, LIST_BOTTOM), 125, width - 150, bottom);
+        self.put(window, list(126, 72, 150, LIST_BOTTOM), width - 150, bottom);
+        self.list_buttons(window, both, LIST_BAR_DOWN);
+
+        let (x, y) = self.summary_place();
+        self.write(window, &extras.summary, x, y, SUMMARY_WIDTH);
+        self.small_clock(window, extras.clock, 191 + self.places.wider, bottom + 23);
+        self.rows(window, scene);
+        if let Some(popup) = &scene.popup {
+            self.popup(window, layout, popup);
+        }
+    }
+
+    /// The keys that a key under the list has opened, and the list beside one of them, which skins have no picture for.
+    fn popup(&mut self, window: &Window, layout: &Layout, scene: &PopupScene) {
+        let areas = layout.stack_items(scene.stack);
+        if let (Some((_, left, tops, bar)), false) = (STACKS.iter().find(|(stack, ..)| *stack == scene.stack), areas.is_empty()) {
+            for (i, (top, area)) in tops.iter().zip(&areas).enumerate() {
+                let down = scene.over == Some(Spot::Item(i)) || scene.fly.as_ref().is_some_and(|(open, _)| *open == i);
+                let left = *left + if down { STACK_DOWN } else { 0 };
+                window.stamp_scaled(&self.sheet, sprite(skin::LIST, left, *top, STACK_KEY.w, STACK_KEY.h), *area);
+            }
+            let (w, h) = (STACK_BAR * self.scale, areas[0].h * areas.len() as i32);
+            let picture = sprite(skin::LIST, *bar, STACK_TOP, STACK_BAR, STACK_KEY.h * areas.len() as i32);
+            window.stamp_scaled(&self.sheet, picture, Rect { x: areas[0].x - w, y: areas[0].y, w, h });
+        }
+        if let Some((item, rows)) = &scene.fly {
+            for (i, ((name, keys), area)) in rows.iter().zip(layout.fly_rows(scene.stack, *item)).enumerate() {
+                let edge = self.scale;
+                window.fill(Rect { x: area.x - edge, y: area.y - edge, w: area.w + 2 * edge, h: area.h + 2 * edge }, self.text);
+                window.fill(area, if scene.over == Some(Spot::Row(i)) { self.chosen } else { self.background });
+                let line = |x: i32| Line { x, y: area.y, h: area.h };
+                self.texts.draw(window, 0, self.text, Side::Left, line(area.x + FLY_IN * edge), name);
+                self.texts.draw(window, 0, self.text, Side::Right, line(area.x + area.w - FLY_IN * edge), keys);
+            }
+        }
+    }
+
+    /// The playlist as only a bar, with the song that is on.
+    fn list_bar(&mut self, window: &Window, scene: &ListScene, both: &Both) {
+        let (top, width) = (self.places.area.y, self.places.area.w);
+        self.put(window, sprite(skin::LIST, 72, 42, PIECE, MINI_HEIGHT), 0, top);
+        self.across(window, sprite(skin::LIST, 72, 57, PIECE, MINI_HEIGHT), PIECE, width - 50, top);
+        self.put(window, sprite(skin::LIST, 99, 42, 50, MINI_HEIGHT), width - 50, top);
+        self.list_buttons(window, both, LIST_WHOLE_DOWN);
+        let length = spell_most(&scene.length);
+        let taken = length.len() as i32 * LETTER_WIDTH;
+        self.write(window, &length, width - 30 - taken, top + 4, taken);
+        self.write(window, &spell_most(&scene.song), 5, top + 4, width - 30 - taken - 10);
+    }
+
+    /// The playlist's own keys are painted, so only a pressed one needs drawing.
+    fn list_buttons(&self, window: &Window, both: &Both, bar_down: Rect) {
+        for (key, area, down) in [(Key::ListClose, LIST_CLOSE, LIST_CLOSE_DOWN), (Key::ListBar, LIST_BAR, bar_down)] {
+            if both.pressed == Some(key) {
+                let area = self.places.from_right(area);
+                self.put(window, down, area.x, area.y);
+            }
+        }
+    }
+
+    /// Puts this picture next to itself from here to there. The last one is cut.
+    fn across(&self, window: &Window, picture: Rect, from: i32, to: i32, y: i32) {
+        let mut x = from;
+        while x < to {
+            let w = if to - x < picture.w { to - x } else { picture.w };
+            self.put(window, Rect { w, ..picture }, x, y);
+            x += w;
+        }
+    }
+
+    fn rows(&mut self, window: &Window, scene: &ListScene) {
+        let scale = self.scale;
+        let mut row = self.places.row;
+        let wider = self.places.wider;
+        self.fill(window, at(row.x, self.places.scroll.y, row.w, self.places.scroll.h), self.background);
+        let line = |x: i32, row: Rect| Line { x: x * scale, y: row.y * scale, h: row.h * scale };
+        if let Some((typing, hint)) = &scene.typing {
+            let width = (LENGTH_RIGHT + wider - NAME_LEFT) * scale;
+            let (color, words) = if typing.text.is_empty() {
+                (self.text, String::from(*hint))
+            } else {
+                // If it is too long, its end shows, as that is where the typing goes on.
+                (self.current, self.texts.fit_end(0, &typing.with_mark(true), width))
+            };
+            if typing.selected {
+                self.fill(window, Rect { x: NAME_LEFT, w: LENGTH_RIGHT + wider - NAME_LEFT, ..row }, self.chosen);
+            }
+            self.texts.draw(window, 0, color, Side::Left, line(NAME_LEFT, row), &words);
+            self.fill(window, at(NAME_LEFT, row.y + row.h - 1, LENGTH_RIGHT + wider - NAME_LEFT, 1), self.current);
+            row.y += row.h;
+        }
+        for one in &scene.lines {
+            if one.mark == Mark::Chosen || one.selected {
+                self.fill(window, row, self.chosen);
+            } else if one.queued {
+                self.fill(window, row, self.queued);
+            }
+            let color = if one.mark == Mark::Current { self.current } else { self.text };
+            self.texts.draw(window, 0, color, Side::Right, line(NUMBER_RIGHT, row), &one.number);
+            let mut room = NAME_WIDTH + wider;
+            if let Some(note) = &one.note {
+                room -= TURN_ROOM;
+                self.texts.draw(window, 0, self.current, Side::Right, line(TURN_RIGHT + wider, row), note);
+            }
+            let name = self.texts.fit(0, &one.name, room * scale);
+            self.texts.draw(window, 0, color, Side::Left, line(NAME_LEFT, row), &name);
+            self.texts.draw(window, 0, color, Side::Right, line(LENGTH_RIGHT + wider, row), &one.length);
+            row.y += row.h;
+        }
+        self.texts.draw(window, 0, self.text, Side::Left, line(NAME_LEFT, row), &scene.message);
+    }
+}

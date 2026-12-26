@@ -1,0 +1,108 @@
+//! The bytes of each message to the Windows sound program, and of its reports. The other side of this is
+//! "windows/wire.c". All numbers are little-endian. No input or output happens here.
+
+pub const GREETING: [u8; 8] = *b"RAsound1";
+pub const HEADER: usize = 4;
+const MOST_SOUND: usize = 4096;
+pub const FULL_VOLUME: u16 = 32768;
+pub const REPORT_SIZE: usize = 28;
+const REPORT_MARK: u32 = 0x70724152;
+
+const START: u8 = 2;
+const SOUND: u8 = 3;
+const PAUSE: u8 = 4;
+const VOLUME: u8 = 5;
+
+#[never_panics]
+fn header(out: &mut Vec<u8>, kind: u8, payload: u16)
+    ensures { length out.new ≡ length out.old + 4 }
+{
+    let size = payload.to_le_bytes();
+    out.push(kind);
+    out.push(0);
+    out.push(size[0]);
+    out.push(size[1]);
+}
+
+/// Drop everything, and count the sound that follows as this jump, at this rate.
+#[never_panics]
+pub fn start(out: &mut Vec<u8>, jump: u32, rate: u32)
+    ensures { length out.new ≡ length out.old + 12 }
+{
+    header(out, START, 8);
+    out.extend_from_slice(&jump.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+}
+
+/// Whole frames of sound, in as many messages as it takes.
+#[never_panics]
+pub fn sounds(out: &mut Vec<u8>, frames: &[u8])
+    requires { length frames.now % 4 ≡ 0 }
+    ensures { length out.new ≡ length out.old + length frames.now + 4 * ((length frames.now + 4095) / 4096) }
+{
+    let mut at = 0;
+    while at < frames.len() {
+        let left = frames.len() - at;
+        let end = at + if left > MOST_SOUND { MOST_SOUND } else { left };
+        sound(out, &frames[at..end]);
+        at = end;
+    }
+}
+
+/// Whole frames of sound, at most MOST_SOUND bytes of them.
+#[never_panics]
+fn sound(out: &mut Vec<u8>, frames: &[u8])
+    requires { (length frames.now ≤ 4096) × (length frames.now % 4 ≡ 0) }
+    ensures { length out.new ≡ length out.old + 4 + length frames.now }
+{
+    header(out, SOUND, frames.len() as u16);
+    out.extend_from_slice(frames);
+}
+
+#[never_panics]
+pub fn pause(out: &mut Vec<u8>, paused: bool)
+    ensures { length out.new ≡ length out.old + 5 }
+{
+    header(out, PAUSE, 1);
+    out.push(if paused { 1 } else { 0 });
+}
+
+/// Each side from 0 to FULL_VOLUME. More is sent as full.
+#[never_panics]
+pub fn volume(out: &mut Vec<u8>, left: u16, right: u16)
+    ensures { length out.new ≡ length out.old + 8 }
+{
+    header(out, VOLUME, 4);
+    out.extend_from_slice(&(if left > FULL_VOLUME { FULL_VOLUME } else { left }).to_le_bytes());
+    out.extend_from_slice(&(if right > FULL_VOLUME { FULL_VOLUME } else { right }).to_le_bytes());
+}
+
+pub struct Report {
+    pub jump: u32,
+    pub heard: u64,
+    pub gaps: u32,
+    pub trouble: u32,
+    pub detail: u32,
+}
+
+#[never_panics]
+fn number(bytes: &[u8; REPORT_SIZE], at: usize) -> u32
+    requires { at + 4 ≤ 28 }
+{
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+/// Reads one report. None if it doesn't begin as every report does.
+#[never_panics]
+pub fn report(bytes: &[u8; REPORT_SIZE]) -> Option<Report> {
+    if number(bytes, 0) != REPORT_MARK {
+        return None;
+    }
+    Some(Report {
+        jump: number(bytes, 4),
+        heard: number(bytes, 8) as u64 | (number(bytes, 12) as u64) << 32,
+        gaps: number(bytes, 16),
+        trouble: number(bytes, 20),
+        detail: number(bytes, 24),
+    })
+}

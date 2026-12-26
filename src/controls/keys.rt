@@ -1,0 +1,185 @@
+//! What the keys do.
+
+use super::{Controls, Key, Showing};
+use crate::ask::{self, Question};
+use crate::menu::action_for;
+use crate::mix::LOUDEST;
+use crate::playlist::Playlist;
+use crate::sdl::{self, Modifiers, Window};
+
+const KEY_B: u32 = 'b' as u32;
+const KEY_C: u32 = 'c' as u32;
+const KEY_D: u32 = 'd' as u32;
+const KEY_J: u32 = 'j' as u32;
+const KEY_K: u32 = 'k' as u32;
+const KEY_M: u32 = 'm' as u32;
+const KEY_R: u32 = 'r' as u32;
+const KEY_S: u32 = 's' as u32;
+const KEY_V: u32 = 'v' as u32;
+const KEY_X: u32 = 'x' as u32;
+const KEY_Z: u32 = 'z' as u32;
+/// How far the left and right keys go, in seconds.
+const ARROW_SECONDS: f64 = 5.0;
+/// How much the up and down keys change the volume.
+const VOLUME_STEP: i64 = LOUDEST as i64 / 10;
+
+impl Controls {
+    /// Whatever is being typed gets the keys first, and then the list that shows.
+    pub fn key_down(&mut self, key: u32, held: bool, with: Modifiers, playlist: &mut Playlist, window: &Window) {
+        let popup = self.popup.take().is_some();
+        if popup && key == sdl::KEY_ESCAPE {
+            // That was all it was for.
+        } else if held && (key == sdl::KEY_ENTER || key == sdl::KEY_PAD_ENTER) {
+            // Holding it down must not also answer what comes next.
+        } else if with.control && !with.shift && key == KEY_D {
+            if !held {
+                self.push(Key::Size, playlist, window);
+            }
+        } else if self.ask().is_some() {
+            self.ask_key(key, with, playlist);
+        } else if self.showing == Showing::Skins && self.skins_key(key, playlist) {
+        } else if self.showing != Showing::Songs && self.row_key(key, playlist) {
+        } else if !with.control && !with.alt && !with.shift && self.page_key(key, playlist) {
+        } else if with.alt && (key == sdl::KEY_UP || key == sdl::KEY_DOWN) {
+            if self.songs_show() {
+                self.move_selected(key == sdl::KEY_UP, playlist);
+            }
+        } else if let Some(action) = action_for(key, with) {
+            // What changes the songs only does so where that can be seen.
+            if !held && (self.songs_show() || !action.changes_songs()) {
+                self.act(action, playlist);
+            }
+        } else if !with.control && !with.alt {
+            self.key(key, held, playlist, window);
+        }
+    }
+
+    /// The same letters as in Winamp.
+    fn key(&mut self, key: u32, held: bool, playlist: &mut Playlist, window: &Window) {
+        match key {
+            sdl::KEY_LEFT => self.arrow(-ARROW_SECONDS, held, playlist),
+            sdl::KEY_RIGHT => self.arrow(ARROW_SECONDS, held, playlist),
+            sdl::KEY_UP | sdl::KEY_DOWN if self.focus.arrows_select() && self.songs_show() => self.select_next(key == sdl::KEY_UP, playlist),
+            sdl::KEY_UP => self.change_volume(VOLUME_STEP, playlist),
+            sdl::KEY_DOWN => self.change_volume(-VOLUME_STEP, playlist),
+            // Holding any other key down counts once.
+            _ if held => {}
+            sdl::KEY_SPACE => playlist.play_or_pause(),
+            KEY_Z => self.push(Key::Previous, playlist, window),
+            KEY_X => self.push(Key::PlayAgain, playlist, window),
+            KEY_C => playlist.pause_or_go_on(),
+            KEY_V => playlist.stop(),
+            KEY_B => self.push(Key::Next, playlist, window),
+            KEY_S => playlist.toggle_shuffle(),
+            KEY_R => playlist.toggle_repeat(),
+            KEY_K => self.push(Key::Skins, playlist, window),
+            KEY_M => self.push(Key::Menu, playlist, window),
+            sdl::KEY_ENTER | sdl::KEY_PAD_ENTER if self.songs_show() => self.play_selected(playlist),
+            KEY_J if playlist.songs().len() > 0 => self.open_finder(playlist),
+            _ => {}
+        }
+    }
+
+    fn arrow(&mut self, seconds: f64, held: bool, playlist: &mut Playlist) {
+        if !held {
+            self.arrow_song = playlist.on();
+        }
+        if self.arrow_song == playlist.on() {
+            playlist.nudge(seconds);
+        }
+    }
+
+    fn ask_key(&mut self, key: u32, with: Modifiers, playlist: &mut Playlist) {
+        let ask = match &mut self.asking {
+            Some(ask) => ask,
+            None => return,
+        };
+        match key {
+            sdl::KEY_BACKSPACE => ask.delete(with.control),
+            sdl::KEY_ENTER | sdl::KEY_PAD_ENTER => match ask.question {
+                Question::Time => {
+                    if let Some(seconds) = ask::seconds(ask.answer.text()) {
+                        playlist.seek(seconds as f64);
+                        self.asking = None;
+                    }
+                }
+                Question::SaveAs => self.save_playlist(playlist),
+            },
+            sdl::KEY_ESCAPE => self.asking = None,
+            sdl::KEY_A if with.control => ask.answer.select_all(),
+            _ => {}
+        }
+    }
+
+    /// The keys that do something else while the skins are shown. False if this isn't one.
+    fn skins_key(&mut self, key: u32, playlist: &Playlist) -> bool {
+        let chosen = self.skins.chosen();
+        if let Some(row) = self.choice_after(key, chosen, playlist) {
+            // Choosing the same one again would read it again.
+            if row == chosen { self.show(row, playlist) } else { self.choose_skin(row, playlist) }
+            return true;
+        }
+        match key {
+            sdl::KEY_ENTER | sdl::KEY_PAD_ENTER | sdl::KEY_ESCAPE => self.show_list(Showing::Songs, playlist),
+            _ => return false,
+        }
+        true
+    }
+
+    /// The row that these keys choose next, in a list where one is chosen. None for any other key. A page keeps one row of
+    /// the last.
+    fn choice_after(&self, key: u32, chosen: usize, playlist: &Playlist) -> Option<usize> {
+        let (last, page) = (self.count(playlist).saturating_sub(1), self.rows().saturating_sub(1));
+        Some(match key {
+            sdl::KEY_UP => chosen.saturating_sub(1),
+            sdl::KEY_DOWN => (chosen + 1).min(last),
+            sdl::KEY_PAGE_UP => chosen.saturating_sub(page),
+            sdl::KEY_PAGE_DOWN => (chosen + page).min(last),
+            sdl::KEY_HOME => 0,
+            sdl::KEY_END => last,
+            _ => return None,
+        })
+    }
+
+    /// Page Up, Page Down, Home and End scroll the list, if nothing in it is chosen: else see `choice_after`. False if this
+    /// isn't one of them.
+    fn page_key(&mut self, key: u32, playlist: &Playlist) -> bool {
+        let (top, page) = (self.top as i64, self.rows() as i64 - 1);
+        let top = match key {
+            sdl::KEY_PAGE_UP => top - page,
+            sdl::KEY_PAGE_DOWN => top + page,
+            sdl::KEY_HOME => 0,
+            sdl::KEY_END => self.count(playlist) as i64,
+            _ => return false,
+        };
+        self.focus.browsed();
+        self.scroll(top, playlist);
+        true
+    }
+
+    /// The keys for a list that is not of songs. False if this isn't one.
+    fn row_key(&mut self, key: u32, playlist: &mut Playlist) -> bool {
+        let choosing = matches!(self.showing, Showing::Menu | Showing::Playlists | Showing::Folders);
+        if let (true, Some(row)) = (choosing, self.choice_after(key, self.chosen_row, playlist)) {
+            self.chosen_row = row;
+            self.show(row, playlist);
+            return true;
+        }
+        match key {
+            sdl::KEY_ENTER | sdl::KEY_PAD_ENTER if self.showing == Showing::Menu => {
+                self.choose_action(self.chosen_row, playlist);
+            }
+            sdl::KEY_ENTER | sdl::KEY_PAD_ENTER if self.showing == Showing::Playlists => {
+                self.choose_playlist(self.chosen_row, false, playlist);
+            }
+            sdl::KEY_ENTER | sdl::KEY_PAD_ENTER if self.showing == Showing::Folders => {
+                self.choose_in_folder(self.chosen_row, false, playlist);
+            }
+            sdl::KEY_ENTER | sdl::KEY_PAD_ENTER | sdl::KEY_ESCAPE => {
+                self.show_list(Showing::Songs, playlist);
+            }
+            _ => return false,
+        }
+        true
+    }
+}

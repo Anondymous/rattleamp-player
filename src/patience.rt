@@ -1,0 +1,36 @@
+//! How long to wait for something before saying that it doesn't work. If this program itself stood still for a while,
+//! the wait starts again: the computer may have been asleep.
+
+use std::time::{Duration, Instant};
+
+/// A turn of the main loop never takes this long by itself.
+const AWAY: Duration = Duration::from_secs(1);
+
+pub struct Patience {
+    /// When it last worked.
+    since: Instant,
+    looked: Instant,
+}
+
+impl Patience {
+    pub fn new() -> Patience {
+        Patience { since: Instant::now(), looked: Instant::now() }
+    }
+
+    /// It works.
+    pub fn renew(&mut self) {
+        self.since = Instant::now();
+    }
+
+    /// Call this in each turn, before `is_over`.
+    pub fn look(&mut self) {
+        if self.looked.elapsed() > AWAY {
+            self.renew();
+        }
+        self.looked = Instant::now();
+    }
+
+    pub fn is_over(&self, most: Duration) -> bool {
+        self.since.elapsed() > most
+    }
+}

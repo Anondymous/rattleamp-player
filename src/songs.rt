@@ -1,0 +1,258 @@
+//! The songs in the list. Each has a ticket, and whatever remembers a song for longer than a moment
+//! remembers that. Its place in the list can change, and it can be taken out; a ticket then finds the
+//! new place, or nothing, but never another song.
+
+use std::cmp::Ordering;
+
+use crate::decoder::Names;
+use crate::folder::{Item, compare};
+use crate::random::Random;
+
+/// More than this are left out, so that adding folders again and again can't make the program slow.
+pub const MOST_SONGS: usize = 20000;
+
+/// Only `Songs` makes these, and never the same one twice.
+#[derive(Clone, Copy, PartialEq)]
+pub struct SongId(usize);
+
+#[derive(Clone)]
+pub struct Song {
+    pub id: SongId,
+    pub item: Item,
+    /// What to call it: the artist and title from its tag, or else its file's name.
+    pub name: String,
+    /// What the search looks in, in small letters. It only ever grows, so a song that was found stays found.
+    pub sought: String,
+    /// Whether anything has started to look for its tag.
+    pub looked_at: bool,
+    /// In seconds, once known.
+    pub length: Option<f64>,
+    /// Whether anything has started to find the length.
+    pub measured: bool,
+    pub damaged: bool,
+    /// Whether it is one of those to remove or move.
+    pub selected: bool,
+}
+
+impl Song {
+    pub fn set_names(&mut self, names: &Names) {
+        self.name = if names.artist.is_empty() { names.title.clone() } else { format!("{} - {}", names.artist, names.title) };
+        self.sought = format!("{} {}", self.sought, self.name.to_lowercase());
+    }
+
+    /// The name with the folder that it is in, if that is worth telling.
+    pub fn full_name(&self) -> String {
+        if self.item.within.is_empty() { self.name.clone() } else { format!("{} \u{B7} {}", self.name, self.item.within) }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Sort { Title, FileName, Reverse, Random }
+
+pub struct Songs {
+    list: Vec<Song>,
+    /// For each ticket ever made, where its song is now.
+    places: Vec<Option<usize>>,
+    /// Changes whenever a song comes, goes or moves.
+    edition: usize,
+}
+
+impl Songs {
+    pub fn new() -> Songs {
+        Songs { list: Vec::new(), places: Vec::new(), edition: 0 }
+    }
+
+    pub fn list(&self) -> &[Song] {
+        &self.list
+    }
+
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    pub fn edition(&self) -> usize {
+        self.edition
+    }
+
+    /// None if the song was taken out.
+    pub fn place(&self, id: SongId) -> Option<usize> {
+        self.places.get(id.0).copied().flatten()
+    }
+
+    pub fn has(&self, id: SongId) -> bool {
+        self.place(id).is_some()
+    }
+
+    pub fn at(&self, place: usize) -> Option<&Song> {
+        self.list.get(place)
+    }
+
+    pub fn at_mut(&mut self, place: usize) -> Option<&mut Song> {
+        self.list.get_mut(place)
+    }
+
+    pub fn get(&self, id: SongId) -> Option<&Song> {
+        self.list.get(self.place(id)?)
+    }
+
+    pub fn get_mut(&mut self, id: SongId) -> Option<&mut Song> {
+        let place = self.place(id)?;
+        self.list.get_mut(place)
+    }
+
+    /// Adds these at the end. False if there was no room for all of them.
+    pub fn add(&mut self, items: Vec<Item>) -> bool {
+        let mut all = true;
+        for item in items {
+            if self.list.len() == MOST_SONGS {
+                all = false;
+                break;
+            }
+            let id = SongId(self.places.len());
+            self.places.push(None);
+            let name = item.name.clone();
+            let sought = format!("{} {}", item.name, item.within).to_lowercase();
+            self.list.push(Song {
+                id, item, name, sought, looked_at: false, length: None, measured: false, damaged: false, selected: false,
+            });
+        }
+        self.changed();
+        all
+    }
+
+    /// Only takes them out of the list. Their files stay.
+    pub fn remove_all(&mut self) {
+        self.list.clear();
+        self.changed();
+    }
+
+    pub fn remove_selected(&mut self) {
+        self.list.retain(|song| !song.selected);
+        self.changed();
+    }
+
+    /// Takes out all but the selected ones.
+    pub fn crop(&mut self) {
+        self.list.retain(|song| song.selected);
+        self.changed();
+    }
+
+    /// Takes these out, if they are still there.
+    pub fn remove(&mut self, gone: &[SongId]) {
+        let mut out = vec![false; self.list.len()];
+        for id in gone {
+            if let Some(place) = self.place(*id) {
+                out[place] = true;
+            }
+        }
+        let mut place = 0;
+        self.list.retain(|_| {
+            place += 1;
+            !out[place - 1]
+        });
+        self.changed();
+    }
+
+    /// Every song whose file is there more than once, but for one of each: `keep` if that is one of them, or else
+    /// the first.
+    pub fn doubles(&self, keep: Option<SongId>) -> Vec<SongId> {
+        let mut order = Vec::new();
+        for place in 0..self.list.len() {
+            order.push(place);
+        }
+        let path = |place: usize| self.list[place].item.path.as_os_str().as_encoded_bytes();
+        // Songs with the same path come together. The one to keep comes first, and the others in the list's order.
+        order.sort_by(|a, b| {
+            let kept = |place: usize| if Some(self.list[place].id) == keep { 0 } else { 1 };
+            path(*a).cmp(path(*b)).then(kept(*a).cmp(&kept(*b))).then(a.cmp(b))
+        });
+        let mut doubles = Vec::new();
+        for i in 1..order.len() {
+            if path(order[i]) == path(order[i - 1]) {
+                doubles.push(self.list[order[i]].id);
+            }
+        }
+        doubles
+    }
+
+    /// Moves the selected songs one place up or down. Those that are at the end already stay there.
+    pub fn move_selected(&mut self, up: bool) {
+        for i in 1..self.list.len() {
+            let (to, from) = if up { (i - 1, i) } else { (self.list.len() - i, self.list.len() - i - 1) };
+            if self.list[from].selected && !self.list[to].selected {
+                self.list.swap(from, to);
+            }
+        }
+        self.changed();
+    }
+
+    /// How far the selected songs can go down, or up if it is less than 0, if they are to go this far. They keep their
+    /// distance to each other, so all of them stop when the first gets to an end.
+    pub fn room_for(&self, by: i64) -> i64 {
+        let (first, last) = match (self.list.iter().position(|song| song.selected), self.list.iter().rposition(|song| song.selected)) {
+            (Some(first), Some(last)) => (first, last),
+            _ => return 0,
+        };
+        by.max(-(first as i64)).min((self.list.len() - 1 - last) as i64)
+    }
+
+    /// Moves the selected songs this many places down, or up if it is less than 0, as far as there is room.
+    pub fn shift_selected(&mut self, by: i64) {
+        let by = self.room_for(by);
+        let (mut moving, mut others) = (Vec::new(), Vec::new());
+        for (place, song) in std::mem::take(&mut self.list).into_iter().enumerate() {
+            if song.selected { moving.push((place as i64 + by, song)); } else { others.push(song); }
+        }
+        // Each goes to its new place, and the others fill what is left.
+        let mut others = others.into_iter();
+        for (place, song) in moving {
+            while (self.list.len() as i64) < place {
+                match others.next() {
+                    Some(other) => self.list.push(other),
+                    None => break,
+                }
+            }
+            self.list.push(song);
+        }
+        self.list.extend(others);
+        self.changed();
+    }
+
+    /// Moves this song to right after the other one, or right before it. False if they are the same, or one is not there.
+    pub fn move_beside(&mut self, song: SongId, other: SongId, before: bool) -> bool {
+        let (from, to) = match (self.place(song), self.place(other)) {
+            (Some(from), Some(to)) if from != to => (from, to),
+            _ => return false,
+        };
+        let moved = self.list.remove(from);
+        // Taking it out moves everything after it up by one.
+        let other = if from < to { to - 1 } else { to };
+        self.list.insert(if before { other } else { other + 1 }, moved);
+        self.changed();
+        true
+    }
+
+    pub fn sort(&mut self, how: Sort, random: &mut Random) {
+        match how {
+            Sort::Title => self.list.sort_by(|a, b| compare(a.name.as_bytes(), b.name.as_bytes())),
+            Sort::FileName => self.list.sort_by(|a, b| {
+                let by_folder = compare(a.item.within.as_bytes(), b.item.within.as_bytes());
+                if by_folder == Ordering::Equal { compare(a.item.name.as_bytes(), b.item.name.as_bytes()) } else { by_folder }
+            }),
+            Sort::Reverse => self.list.reverse(),
+            Sort::Random => random.mix(&mut self.list),
+        }
+        self.changed();
+    }
+
+    /// Everything that changes which song is where ends with this.
+    fn changed(&mut self) {
+        for place in &mut self.places {
+            *place = None;
+        }
+        for i in 0..self.list.len() {
+            self.places[self.list[i].id.0] = Some(i);
+        }
+        self.edition += 1;
+    }
+}

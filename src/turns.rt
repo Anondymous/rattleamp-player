@@ -1,0 +1,42 @@
+//! Which song to look into next, when each song needs it once.
+
+use crate::songs::{Song, SongId, Songs};
+
+pub struct Turns {
+    /// Every song before this place has had its turn, in this edition of the list.
+    done: usize,
+    edition: usize,
+}
+
+impl Turns {
+    pub fn new() -> Turns {
+        Turns { done: 0, edition: 0 }
+    }
+
+    /// The songs at the places on screen go first, and then the rest in order. `had` says whether a song
+    /// has had its turn. None once all of them have.
+    pub fn next<F: Fn(&Song) -> bool>(&mut self, songs: &Songs, on_screen: &[usize], had: F) -> Option<SongId> {
+        if self.edition != songs.edition() {
+            self.edition = songs.edition();
+            self.done = 0;
+        }
+        for place in on_screen {
+            if let Some(song) = songs.at(*place) {
+                if !had(song) {
+                    return Some(song.id);
+                }
+            }
+        }
+        while let Some(song) = songs.at(self.done) {
+            if !had(song) {
+                return Some(song.id);
+            }
+            self.done += 1;
+        }
+        None
+    }
+
+    pub fn all_had(&self, songs: &Songs) -> bool {
+        self.edition == songs.edition() && self.done == songs.len()
+    }
+}

@@ -1,0 +1,4 @@
+#!/bin/sh
+# Rattleamp.exe starts this inside Linux. It plays the sound that the player sends it, on file 4, and tells on file 3
+# what was heard. The player's ordinary input and output lead nowhere, so nothing that is printed can get in between.
+exec "$(dirname "$0")/rattleamp" --windows-sound "$@" 3<&0 4>&1 </dev/null >/dev/null 2>&1

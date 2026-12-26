@@ -1,0 +1,100 @@
+//! What was used last: the player, the list, or the window for finding a song. The wheel, the keys and the list go by it.
+
+use std::time::{Duration, Instant};
+
+/// So long after somebody scrolled or clicked in the list, it doesn't go to the next song by itself. That would put another
+/// song under the mouse.
+const BROWSING: Duration = Duration::from_secs(10);
+/// If Enter closed the window for finding a song and is held down, it comes again to the player, as if it was new. This is
+/// longer than Windows ever takes for that.
+const ENTER_AGAIN: Duration = Duration::from_millis(1100);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    /// Nothing was clicked yet, or a list was opened from the player: the wheel is for the list, Up and Down for the volume.
+    Neither,
+    Player,
+    List,
+}
+
+pub struct Focus {
+    /// Which of the two was clicked last.
+    part: Part,
+    /// Whether the window for finding a song was opened or clicked after that.
+    finder: bool,
+    /// When the list was last scrolled or clicked in. None once somebody asked for another song.
+    browsed: Option<Instant>,
+    /// When a song was chosen in that window, or Enter came again after that. None once the mouse was used.
+    jumped: Option<Instant>,
+}
+
+impl Focus {
+    pub fn new() -> Focus {
+        Focus { part: Part::Neither, finder: false, browsed: None, jumped: None }
+    }
+
+    /// The list was clicked, or else the player. The desktop keeps a click on a title bar to itself, so not every one of
+    /// these comes with a `MouseDown`. Which window has the keyboard says nothing: WSL gives it to the list also when the
+    /// player is clicked.
+    pub fn clicked(&mut self, list: bool) {
+        self.part = if list { Part::List } else { Part::Player };
+        self.finder = false;
+        self.jumped = None;
+        if list {
+            self.browsed();
+        }
+    }
+
+    /// The window for finding a song was opened, or clicked.
+    pub fn finder_used(&mut self) {
+        self.finder = true;
+    }
+
+    /// Something else than the songs shows in the list now, and there is something to scroll.
+    pub fn list_opened(&mut self) {
+        if self.part == Part::Player {
+            self.part = Part::Neither;
+        }
+    }
+
+    pub fn browsed(&mut self) {
+        self.browsed = Some(Instant::now());
+    }
+
+    /// Whoever asks for another song is done looking.
+    pub fn asked_for_song(&mut self) {
+        self.browsed = None;
+    }
+
+    /// The window for finding a song closed, and plays one.
+    pub fn jumped(&mut self) {
+        self.jumped = Some(Instant::now());
+    }
+
+    /// Enter was pressed for the list. Whether that is still the one that closed the window for finding a song.
+    pub fn is_old_enter(&mut self) -> bool {
+        let old = self.jumped.is_some_and(|at| at.elapsed() < ENTER_AGAIN);
+        if old {
+            self.jumped();
+        }
+        old
+    }
+
+    pub fn wheel_is_for_list(&self) -> bool {
+        self.part != Part::Player
+    }
+
+    /// Whether Up and Down select songs.
+    pub fn arrows_select(&self) -> bool {
+        self.part == Part::List
+    }
+
+    /// Whether what is typed goes to the window for finding a song, if it is open.
+    pub fn finder_types(&self) -> bool {
+        self.finder
+    }
+
+    pub fn is_browsing(&self) -> bool {
+        self.browsed.is_some_and(|at| at.elapsed() < BROWSING)
+    }
+}

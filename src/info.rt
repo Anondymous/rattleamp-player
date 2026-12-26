@@ -1,0 +1,90 @@
+//! All that there is to know about one song. It takes the place of the songs in the list.
+
+use std::fs::File;
+use std::io::{Seek, SeekFrom};
+
+use crate::decoder::{Index, fields, read_info};
+use crate::folder::{open_song, shown};
+use crate::message::Message;
+use crate::songs::Song;
+use crate::titles::OLD_TAG;
+
+pub struct Info {
+    file: Option<File>,
+    /// What the tag says, once read: the title, artist, album and year.
+    tag: Vec<String>,
+    message: Option<Message>,
+    /// Whether it has looked at the end of the file, where the old kind of tag is.
+    at_end: bool,
+    index: Option<Index>,
+    size: u64,
+    name: String,
+    folder: String,
+}
+
+impl Info {
+    pub fn new(song: &Song) -> Info {
+        let path = song.item.path.as_path();
+        let file = open_song(path).ok();
+        Info {
+            tag: Vec::new(),
+            message: file.as_ref().and_then(|file| read_info(file).ok()),
+            at_end: false,
+            // This needs a file of its own, as both read through theirs.
+            index: open_song(path).ok().and_then(|file| Index::start(&file).ok()),
+            size: file.as_ref().and_then(|file| file.metadata().ok()).map_or(0, |about| about.len()),
+            file,
+            name: path.file_name().map_or(String::new(), |name| shown(&name.to_string_lossy())),
+            folder: path.parent().map_or(String::new(), |folder| shown(&folder.to_string_lossy())),
+        }
+    }
+
+    /// Takes in what is ready. Never waits.
+    pub fn pump(&mut self) {
+        if let Some(index) = &mut self.index {
+            index.pump();
+        }
+        match self.message.as_mut().and_then(|message| message.pump()) {
+            None => {}
+            Some(Err(_)) => self.message = None,
+            Some(Ok(bytes)) => {
+                self.message = None;
+                self.tag = fields(&bytes);
+                if self.tag.iter().all(|field| field.is_empty()) && !self.at_end {
+                    self.at_end = true;
+                    if let Some(file) = &mut self.file {
+                        if file.seek(SeekFrom::End(-OLD_TAG)).is_ok() {
+                            self.message = read_info(file).ok();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// What to show, a line for each.
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for (what, field) in ["Title", "Artist", "Album", "Year"].into_iter().zip(0..) {
+            let value = self.tag.get(field).filter(|value| !value.is_empty());
+            lines.push(format!("{}: {}", what, value.map_or("-", |value| value.as_str())));
+        }
+        let mut words = String::from("MP3");
+        if let Some(index) = &self.index {
+            if let Some(kilobits) = index.kilobits() {
+                words.push_str(&format!(", {} kbps", kilobits));
+            }
+            if let Some(format) = index.format() {
+                let channels = if format.channels == 1 { "mono" } else { "stereo" };
+                words.push_str(&format!(", {} Hz, {}", format.rate, channels));
+            }
+        }
+        lines.push(match &self.file {
+            Some(_) => format!("Format: {}, {:.1} MB", words, self.size as f64 / 1_000_000.0),
+            None => String::from("The file is gone, or can't be opened"),
+        });
+        lines.push(format!("File: {}", self.name));
+        lines.push(format!("Folder: {}", self.folder));
+        lines
+    }
+}

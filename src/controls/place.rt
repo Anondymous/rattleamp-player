@@ -1,0 +1,74 @@
+//! Where the player and the list are on the screen, and how large the list can get.
+
+use super::Controls;
+use crate::dock::{Joint, Shown, Side};
+use crate::sdl::{self, Rect};
+
+impl Controls {
+    /// Where a place in the list's part is on the screen.
+    pub fn on_screen_at(&self, x: i32, y: i32) -> (i32, i32) {
+        let list = self.list_place();
+        (list.0 + x, list.1 + y - self.layout.list.y)
+    }
+
+    /// Where the list is on the screen.
+    pub fn list_place(&self) -> (i32, i32) {
+        if self.dock.shape.apart { self.dock.place } else { (self.player_place.0, self.player_place.1 + self.layout.list.y) }
+    }
+
+    /// Where the player is on the screen.
+    pub fn player_area(&self) -> Rect {
+        Rect { x: self.player_place.0, y: self.player_place.1, ..self.layout.player }
+    }
+
+    /// Makes the list smaller if the window that it is in is taller than the screen, as its corner would then be
+    /// out of reach wherever the window goes.
+    pub fn fit_list(&mut self) {
+        if self.dock.shape.list != Shown::Open || self.holds_list() {
+            return;
+        }
+        let list = self.layout.list;
+        // While docked, the player is over it in the same window.
+        let (over, window) = if self.dock.shape.apart { (0, self.dock.place) } else { (list.y, self.player_place) };
+        if let Some(screen) = self.screen_under(window) {
+            let most = self.taller_by(screen.h - over - list.h);
+            if self.dock.shape.taller > most {
+                self.dock.resize(self.dock.shape.wider, most, most);
+            }
+        }
+    }
+
+    /// How many steps taller than at first the list can be made by pulling its corner down to the screen's end.
+    pub fn most_taller(&self) -> i32 {
+        match self.screen_under(self.list_place()) {
+            Some(screen) => self.taller_by(screen.y + screen.h - self.list_place().1 - self.layout.list.h),
+            None => i32::MAX,
+        }
+    }
+
+    /// How many steps taller than at first the list is with this many more pixels. If it is less than none, that
+    /// rounds down too.
+    fn taller_by(&self, pixels: i32) -> i32 {
+        self.dock.shape.taller + pixels.div_euclid(self.layout.step.1)
+    }
+
+    /// The screen that the middle of a window's top is on, if the window is as wide as the list.
+    fn screen_under(&self, (x, y): (i32, i32)) -> Option<Rect> {
+        sdl::screen_at(x + self.layout.list.w / 2, y + 1)
+    }
+
+    /// Takes the list off and puts it at the player's side: the right, or the left if there is no room.
+    pub fn undock(&mut self) {
+        let w = self.layout.list.w + self.dock.shape.wider * self.layout.step.0;
+        for (side, far) in [(Side::Right, w - 1), (Side::Left, 0)] {
+            let place = Joint::Beside(side).place(self.player_area(), w);
+            if sdl::on_a_screen(place.0 + far, place.1) {
+                self.dock.shape.apart = true;
+                self.dock.join(Some(Joint::Beside(side)));
+                self.dock.place = place;
+                return;
+            }
+        }
+        self.note = String::from("No room beside the player");
+    }
+}

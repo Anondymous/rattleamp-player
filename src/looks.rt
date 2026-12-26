@@ -1,0 +1,512 @@
+//! Which look is on, Rattleamp's own or a skin, and which windows there are. This changes the windows when
+//! another look is chosen, or when the list is pulled off, docked, resized or hidden.
+
+use std::time::{Duration, Instant};
+
+use crate::art::Art;
+use crate::classic::{self, Classic, Extras};
+use crate::controls::Controls;
+use crate::dock::{DockShape, Joint, Shown};
+use crate::finder::{FinderScene, FinderView};
+use crate::layout::Layout;
+use crate::look;
+use crate::playlist::Playlist;
+use crate::scene::Scene;
+use crate::sdl::{self, Change, Event, Rect, Role, Window};
+use crate::shapes::Canvas;
+use crate::spectrum::Spectrum;
+use crate::view::View;
+
+/// What draws in one window. Its pictures belong to that window.
+struct Drawer {
+    own: View,
+    /// This draws instead while a skin is on.
+    classic: Option<Classic>,
+}
+
+impl Drawer {
+    /// `scale` is the size of the skin, if one is on.
+    fn new(window: &Window, program: &str, art: &Art<Canvas>, controls: &Controls, scale: i32) -> Result<Drawer, String> {
+        let mut drawer = Drawer { own: View::new(window, program, art, &controls.dock.shape)?, classic: None };
+        drawer.set_skin(window, program, controls, scale)?;
+        drawer.set_shape(&controls.dock.shape);
+        Ok(drawer)
+    }
+
+    fn set_skin(&mut self, window: &Window, program: &str, controls: &Controls, scale: i32) -> Result<(), String> {
+        self.classic = match controls.skins.skin() {
+            Some(skin) => Some(Classic::new(window, program, skin, scale, &controls.dock.shape)?),
+            None => None,
+        };
+        Ok(())
+    }
+
+    fn set_shape(&mut self, shape: &DockShape) {
+        self.own.set_shape(shape);
+        if let Some(classic) = &mut self.classic {
+            classic.set_shape(shape);
+        }
+    }
+
+    fn forget(&mut self) {
+        self.own.forget();
+        if let Some(classic) = &mut self.classic {
+            classic.forget();
+        }
+    }
+}
+
+/// A window that follows the mouse or the player is sent on at most this often. No screen shows more.
+const BETWEEN_MOVES: Duration = Duration::from_millis(8);
+
+/// So long after it opens, a window can still be on its way to its place.
+const OPENING: Duration = Duration::from_millis(300);
+/// The windows that were put out of sight end one by one, each after nobody pressed a key or button for this long.
+const QUIET: Duration = Duration::from_millis(350);
+/// With more of them than this, the oldest ends right away.
+const MOST_LEAVING: usize = 4;
+/// If the desktop hasn't put one out of sight by now, it won't, and that one ends right away.
+const STILL_THERE: Duration = Duration::from_millis(120);
+
+/// A window that closes. Ending one is slow under WSL: that first waits for Windows to have shown every picture so far, and
+/// Windows can then fade it out. Moving one is quick. So it is first put out of sight. When it ends, everything on screen
+/// can still stand still for a moment, so that waits until nobody is busy.
+struct Leaving {
+    window: Window,
+    since: Instant,
+    to: (i32, i32),
+}
+
+impl Leaving {
+    fn was_refused(&self) -> bool {
+        self.since.elapsed() >= STILL_THERE && self.window.place() != self.to
+    }
+}
+
+/// The list's own window.
+struct Pane {
+    drawer: Drawer,
+    window: Window,
+    /// Where it was last sent, or was found to be. If the desktop won't have it there, where it was sent all the same.
+    place: (i32, i32),
+    /// When it was last sent somewhere.
+    sent: Instant,
+    opened: Instant,
+    /// Where it belonged, and where the desktop put it instead, the last time.
+    refused: Option<((i32, i32), (i32, i32))>,
+    /// Whether a popup was open in it at the last look.
+    popup: bool,
+}
+
+impl Pane {
+    /// The window came to rest, and belongs here. If the desktop puts it in the same other place twice, it stays there,
+    /// as asking again and again would never end.
+    fn accept(&mut self, wanted: (i32, i32)) {
+        if self.place == wanted {
+            return;
+        }
+        let refused = Some((wanted, self.place));
+        if self.refused == refused {
+            self.place = wanted;
+        }
+        self.refused = refused;
+    }
+
+    /// Moves the window here, unless it was sent here before. Says whether it did.
+    fn send(&mut self, place: (i32, i32)) -> bool {
+        if place == self.place || self.sent.elapsed() < BETWEEN_MOVES {
+            return false;
+        }
+        self.window.move_to(place);
+        self.place = place;
+        self.sent = Instant::now();
+        true
+    }
+}
+
+/// The window for finding a song.
+struct FinderPane { view: FinderView, window: Window }
+
+pub struct Looks {
+    /// The folder with the fonts.
+    program: String,
+    /// The pictures of our own look, for every window that opens.
+    art: Art<Canvas>,
+    drawer: Drawer,
+    /// Only there while the list has a window of its own.
+    pane: Option<Pane>,
+    finder: Option<FinderPane>,
+    leaving: Vec<Leaving>,
+    /// When somebody last did something. Until `QUIET` later no window ends, except one that
+    /// can still be seen, or one too many.
+    busy: Instant,
+    /// While the player is minimized, the list has no window either. WSL never tells that a window was minimized, or is
+    /// back, so this goes by our own key, and by the first sign that somebody sees the player again.
+    minimized: bool,
+    /// The version of the skin, its size, and the shape, as the windows show them now.
+    shown: (usize, i32, DockShape),
+    bars: usize,
+    /// The summary under the list, and since when it is that.
+    summary: (String, Instant),
+}
+
+impl Looks {
+    pub fn new(window: &Window, program: &str, controls: &Controls) -> Result<Looks, String> {
+        let shape = controls.dock.shape;
+        let art = Art::paint();
+        Ok(Looks {
+            program: String::from(program),
+            drawer: Drawer::new(window, program, &art, controls, 0)?,
+            art,
+            pane: None,
+            finder: None,
+            leaving: Vec::new(),
+            busy: Instant::now(),
+            minimized: false,
+            // No skin has this size, so the first `follow` sets everything.
+            shown: (0, -1, shape),
+            bars: 0,
+            summary: (String::new(), Instant::now()),
+        })
+    }
+
+    /// Whose event it is. Places in the list's window become places in the layout, which has the list under
+    /// the player. None if it means nothing to the controls.
+    pub fn receive(&mut self, id: u32, event: Event, window: &Window, controls: &mut Controls, playlist: &mut Playlist) -> Option<Event> {
+        if let Event::KeyDown { .. } | Event::MouseDown(..) | Event::RightDown(..) | Event::Window(Change::Grabbed) = &event {
+            self.busy = Instant::now();
+        }
+        // SDL gives this to no window if the mouse is outside all of ours.
+        if let (Event::MouseUp(..), 0) = (&event, id) {
+            controls.let_go_outside(playlist, window);
+            controls.find(Event::MouseUp(-1, -1), playlist);
+            return None;
+        }
+        if self.finder.as_ref().is_some_and(|finder| finder.window.id() == id) {
+            return self.receive_for_finder(event, controls, playlist);
+        }
+        if let Event::KeyDown { .. } | Event::MouseDown(..) | Event::Wheel(_) | Event::Window(Change::Grabbed) = &event {
+            self.minimized = false;
+        }
+        let is_pane = self.pane.as_ref().is_some_and(|pane| pane.window.id() == id);
+        let known = is_pane || window.id() == id;
+        if let Event::MouseMove(x, y, _) = &event {
+            controls.mouse_moved_in(is_pane, *x, *y);
+        }
+        let down = if is_pane { controls.layout.list.y } else { 0 };
+        match event {
+            Event::MouseDown(..) | Event::MouseMove(..) | Event::MouseUp(..) | Event::RightDown(..) | Event::Window(_) if !known => None,
+            Event::MouseDown(x, y, with) => {
+                // A list that is docked at a side has its place from there.
+                if is_pane && controls.dock.side.is_none() {
+                    self.find_pane(controls);
+                }
+                Some(Event::MouseDown(x, y + down, with))
+            }
+            Event::MouseMove(x, y, held) => Some(Event::MouseMove(x, y + down, held)),
+            Event::MouseUp(x, y) => Some(Event::MouseUp(x, y + down)),
+            Event::RightDown(x, y) => Some(Event::RightDown(x, y + down)),
+            Event::Window(change) => {
+                match change {
+                    Change::Close if is_pane => controls.close_list(playlist),
+                    Change::Close => return Some(Event::Window(Change::Close)),
+                    // Most of these are answers to our own moves. What counts is where the windows come to rest.
+                    // Right after a window opens, WSL first tells of a place where it isn't.
+                    Change::Moved => controls.dock.has_moved(!self.pane.as_ref().is_some_and(|pane| pane.opened.elapsed() < OPENING)),
+                    Change::Grabbed => controls.bar_was_clicked(is_pane),
+                    Change::Minimized if !is_pane => self.minimized = true,
+                    Change::Minimized => {}
+                    Change::GotKeys | Change::Shown | Change::Redraw => {
+                        if let (Change::GotKeys | Change::Shown, false) = (&change, is_pane) {
+                            self.minimized = false;
+                        }
+                        self.forget();
+                    }
+                }
+                None
+            }
+            _ => Some(event),
+        }
+    }
+
+    /// The same for the window for finding a song. What is typed there is still for the controls to give out.
+    fn receive_for_finder(&mut self, event: Event, controls: &mut Controls, playlist: &mut Playlist) -> Option<Event> {
+        match event {
+            Event::KeyDown { .. } | Event::Text(_) | Event::Quit => return Some(event),
+            Event::Window(Change::Close) => controls.finder = None,
+            Event::Window(Change::Grabbed) => controls.find(event, playlist),
+            Event::Window(Change::Shown | Change::GotKeys | Change::Redraw) => {
+                if let Some(finder) = &mut self.finder {
+                    finder.view.forget();
+                }
+            }
+            Event::Window(_) => {}
+            _ => controls.find(event, playlist),
+        }
+        None
+    }
+
+    fn forget(&mut self) {
+        self.drawer.forget();
+        if let Some(pane) = &mut self.pane {
+            pane.drawer.forget();
+        }
+    }
+
+    /// The desktop moves the list's window when it is dragged, or puts it elsewhere than it was sent. This finds it.
+    fn find_pane(&mut self, controls: &mut Controls) {
+        if let Some(pane) = &mut self.pane {
+            pane.place = pane.window.place();
+            controls.dock.place = pane.place;
+        }
+    }
+
+    /// Docks the list where it has come to rest, or takes it along with the player.
+    fn follow_player(&mut self, window: &Window, controls: &mut Controls) {
+        if !controls.dock.shape.apart || controls.is_pulling() || self.minimized {
+            return;
+        }
+        let (player, list) = (controls.player_area(), controls.layout.list);
+        let sent = self.pane.as_ref().is_some_and(|pane| pane.place == controls.dock.place);
+        let settled = sent && controls.dock.has_settled(|| window.mouse().1);
+        if settled {
+            self.find_pane(controls);
+            let (x, y) = controls.dock.place;
+            controls.dock.land(player, Rect { x, y, ..list });
+        }
+        if let Some(side) = controls.dock.side {
+            controls.dock.place = Joint::Beside(side).place(player, list.w);
+            if let (Some(pane), true) = (&mut self.pane, settled) {
+                pane.accept(controls.dock.place);
+            }
+        }
+    }
+
+    /// Changes the windows to what is chosen now, if they aren't like that yet.
+    pub fn follow(
+        &mut self, window: &Window, controls: &mut Controls, playlist: &Playlist, spectrum: &mut Spectrum,
+    ) -> Result<(), String> {
+        if controls.minimized {
+            controls.minimized = false;
+            self.minimized = true;
+        }
+        controls.player_place = window.place();
+        self.end_leaving(window, controls);
+        self.follow_player(window, controls);
+        // The size only matters to a skin.
+        let scale = if controls.skins.skin().is_some() { controls.scale } else { 0 };
+        let wanted = (controls.skins.version, scale, controls.dock.shape);
+        if wanted != self.shown {
+            let new_look = (wanted.0, wanted.1) != (self.shown.0, self.shown.1);
+            let mut layout = layout_of(scale, &wanted.2);
+            if new_look && layout.step != controls.layout.step {
+                controls.dock.change_steps(controls.layout.step, layout.step);
+                layout = layout_of(scale, &controls.dock.shape);
+            }
+            let wanted = (wanted.0, wanted.1, controls.dock.shape);
+            self.shown = wanted;
+            let (w, h) = layout.window(wanted.2.apart);
+            window.resize(w, h);
+            window.drag_by(&[layout.title_bar]);
+            if new_look {
+                self.drawer.set_skin(window, &self.program, controls, scale)?;
+            }
+            // Its pictures are of the look before, or the list is closed and has no size.
+            if new_look || wanted.2.list == Shown::Closed {
+                self.close_pane(window, controls);
+            }
+            self.drawer.set_shape(&wanted.2);
+            if let Some(pane) = &mut self.pane {
+                pane.drawer.set_shape(&wanted.2);
+                pane.window.resize(layout.list.w, layout.list.h);
+                pane.window.drag_by(&handles(&layout));
+            }
+            if new_look || layout.bars != self.bars {
+                self.bars = layout.bars;
+                *spectrum = Spectrum::new(&layout);
+            }
+            controls.set_layout(layout, playlist);
+            controls.fit_list();
+            self.forget();
+        }
+        self.follow_pane(window, controls, scale);
+        self.follow_finder(window, controls);
+        Ok(())
+    }
+
+    /// Opens or closes the window for finding a song.
+    fn follow_finder(&mut self, window: &Window, controls: &mut Controls) {
+        if self.minimized {
+            controls.finder = None;
+        }
+        if controls.finder.is_none() {
+            if let Some(finder) = self.finder.take() {
+                self.send_away(finder.window, window, controls);
+            }
+        } else if self.finder.is_none() {
+            match self.open_finder(window, controls.player_place) {
+                Ok(finder) => self.finder = Some(finder),
+                Err(problem) => {
+                    controls.finder = None;
+                    controls.note = problem;
+                }
+            }
+        }
+    }
+
+    /// Gives the keyboard to the window that was clicked last. Not every desktop does that by itself when another one goes.
+    fn give_keys(&self, window: &Window, controls: &Controls) {
+        if self.minimized {
+            return;
+        }
+        match (&self.finder, &self.pane) {
+            (Some(finder), _) if controls.types_in_finder() => finder.window.take_keys(),
+            (_, Some(pane)) if controls.list_gets_keys() => pane.window.take_keys(),
+            _ => window.take_keys(),
+        }
+    }
+
+    /// Closes a window. It is gone at once for whoever looks, and the keyboard goes to one that stays.
+    fn send_away(&mut self, closed: Window, window: &Window, controls: &Controls) {
+        let to = closed.move_out_of_sight();
+        self.leaving.push(Leaving { window: closed, since: Instant::now(), to });
+        self.busy = Instant::now();
+        self.give_keys(window, controls);
+    }
+
+    /// Ends a window that was put out of sight, if it is time.
+    fn end_leaving(&mut self, window: &Window, controls: &Controls) {
+        if self.leaving.is_empty() {
+            return;
+        }
+        // Something is being dragged.
+        if window.mouse().1 {
+            self.busy = Instant::now();
+        }
+        let oldest = self.busy.elapsed() >= QUIET || self.leaving.len() > MOST_LEAVING;
+        let refused = self.leaving.iter().position(|leaving| leaving.was_refused());
+        if let Some(place) = refused.or(if oldest { Some(0) } else { None }) {
+            let leaving = self.leaving.remove(place);
+            // The desktop may have given it the keyboard. Then what is typed while it ends would be lost.
+            self.give_keys(window, controls);
+            drop(leaving);
+            self.busy = Instant::now();
+        }
+    }
+
+    fn close_pane(&mut self, window: &Window, controls: &Controls) {
+        if let Some(pane) = self.pane.take() {
+            self.send_away(pane.window, window, controls);
+        }
+    }
+
+    fn open_finder(&self, window: &Window, player: (i32, i32)) -> Result<FinderPane, String> {
+        let size = (look::FINDER_WIDTH, look::FINDER_HEIGHT);
+        let mut place = (player.0 + look::FINDER_IN, player.1 + look::FINDER_IN);
+        if let Some(screen) = sdl::screen_at(player.0 + look::WINDOW_WIDTH / 2, player.1 + 1) {
+            place = (within(place.0, size.0, screen.x, screen.w), within(place.1, size.1, screen.y, screen.h));
+        }
+        let own = window.open_another(Role::Finder, "Jump to file", place, size)?;
+        own.drag_by(&[look::FINDER_TITLE_BAR]);
+        Ok(FinderPane { view: FinderView::new(&own, &self.program, &self.art)?, window: own })
+    }
+
+    /// Opens, moves or closes the list's own window.
+    fn follow_pane(&mut self, window: &Window, controls: &mut Controls, scale: i32) {
+        let shape = controls.dock.shape;
+        if !shape.apart || shape.list == Shown::Closed || self.minimized {
+            self.close_pane(window, controls);
+            return;
+        }
+        let place = controls.dock.place;
+        if let Some(pane) = &mut self.pane {
+            if pane.send(place) {
+                // It only comes to rest after this.
+                controls.dock.has_moved(false);
+            }
+            // An open popup can lie over the title bar. Then clicks there are for the popup, and not for the desktop.
+            let popup = controls.popup.is_some();
+            if popup != pane.popup {
+                pane.popup = popup;
+                pane.window.drag_by(&if popup { Vec::new() } else { handles(&controls.layout) });
+            }
+            return;
+        }
+        // Where nobody could reach it, it would be lost.
+        if !sdl::on_a_screen(place.0 + controls.layout.list.w / 2, place.1 + 5) {
+            controls.dock.under();
+            return;
+        }
+        match self.open_pane(window, controls, scale) {
+            Ok(pane) => {
+                self.pane = Some(pane);
+                // The desktop may put it elsewhere.
+                controls.dock.has_moved(false);
+            }
+            Err(problem) => {
+                controls.dock.under();
+                controls.note = problem;
+            }
+        }
+    }
+
+    fn open_pane(&self, window: &Window, controls: &Controls, scale: i32) -> Result<Pane, String> {
+        let (place, layout) = (controls.dock.place, &controls.layout);
+        let own = window.open_another(Role::List, "Rattleamp playlist", place, (layout.list.w, layout.list.h))?;
+        own.drag_by(&handles(layout));
+        let drawer = Drawer::new(&own, &self.program, &self.art, controls, scale)?;
+        Ok(Pane { drawer, window: own, place, sent: Instant::now(), opened: Instant::now(), refused: None, popup: false })
+    }
+
+    pub fn draw(&mut self, window: &Window, scene: Scene, playlist: &Playlist, controls: &Controls, spectrum: &Spectrum) {
+        let layout = &controls.layout;
+        if let (Some(pane), Some(finder)) = (&mut self.finder, &controls.finder) {
+            pane.view.draw(&pane.window, FinderScene::now(finder, playlist, controls.types_in_finder()));
+        }
+        let (both, since) = (scene.both, scene.since);
+        if self.summary.0 != scene.list.summary {
+            self.summary = (scene.list.summary.clone(), Instant::now());
+        }
+        let summary_since = self.summary.1.elapsed().as_millis();
+        let extras = if self.drawer.classic.is_some() { Some(Extras::now(playlist, controls, spectrum, &scene, summary_since)) } else { None };
+        let Scene { player, list, .. } = scene;
+        match (extras, controls.dock.shape.apart) {
+            (Some(extras), false) => {
+                if let Some(classic) = &mut self.drawer.classic {
+                    classic.draw(window, layout, Some((player, extras.player)), Some((list, extras.list)), both);
+                }
+            }
+            (Some(extras), true) => {
+                if let Some(classic) = &mut self.drawer.classic {
+                    classic.draw(window, layout, Some((player, extras.player)), None, both);
+                }
+                if let Some(Pane { drawer: Drawer { classic: Some(classic), .. }, window, .. }) = &mut self.pane {
+                    classic.draw(window, layout, None, Some((list, extras.list)), both);
+                }
+            }
+            (None, false) => self.drawer.own.draw(window, layout, Some(player), Some(list), both, since),
+            (None, true) => {
+                self.drawer.own.draw(window, layout, Some(player), None, both, since);
+                if let Some(pane) = &mut self.pane {
+                    pane.drawer.own.draw(&pane.window, layout, None, Some(list), both, since);
+                }
+            }
+        }
+    }
+}
+
+/// Where something of this size starts so that it is on the screen, as near as can be to where it was to start. If it
+/// is too large, its start shows.
+fn within(at: i32, size: i32, from: i32, room: i32) -> i32 {
+    let last = from + room - size;
+    if at < from || last < from { from } else if at > last { last } else { at }
+}
+
+fn layout_of(scale: i32, shape: &DockShape) -> Layout {
+    if scale > 0 { classic::layout(scale, shape) } else { look::layout(shape) }
+}
+
+/// Where the list's own window can be dragged by.
+fn handles(layout: &Layout) -> Vec<Rect> {
+    layout.handles.iter().map(|area| Rect { y: area.y - layout.list.y, ..*area }).collect()
+}

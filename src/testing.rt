@@ -1,0 +1,178 @@
+//! For the tests: with RATTLEAMP_TEST set, says what happens, and stops when the music does.
+
+use crate::controls::Controls;
+use crate::dock::Shown;
+use crate::finder::FinderScene;
+use crate::player::State;
+use crate::playlist::Playlist;
+use crate::scene::{Mark, Scene};
+use crate::sdl::Window;
+use crate::spectrum::Shape;
+
+pub struct Report { on: bool, stays: bool, list: String, lit: String, song: String, headline: String, ended: String, popup: String, finder: String, state: String, look: String, balance: i32, even: String, shape: String, dock: String }
+
+impl Report {
+    pub fn new() -> Report {
+        let on = std::env::var("RATTLEAMP_TEST").is_ok();
+        // SDL can only be started once. This is after the first window has opened.
+        if on && Window::open("", 1, 1, false, false).is_ok() {
+            println!("A second first window opened");
+            std::process::exit(1);
+        }
+        // For what is tested after something went wrong.
+        let stays = std::env::var("RATTLEAMP_STAYS").is_ok();
+        Report { on, stays, list: String::new(), lit: String::new(), song: String::new(), headline: String::new(), ended: String::new(), popup: String::from("popup"), finder: String::from("finder"), state: String::new(), look: String::new(), balance: 0, even: String::new(), shape: String::from("shape bars"), dock: String::from("dock under open") }
+    }
+
+    /// Says whether the test is over: the last song has ended, or play has stopped at one that fails.
+    pub fn finished(&mut self, playlist: &Playlist, controls: &Controls, scene: &Scene) -> Result<bool, String> {
+        if !self.on {
+            return Ok(false);
+        }
+        let mut list = format!("list ({}) {}", scene.list.summary, scene.list.message);
+        if let Some((typing, _)) = &scene.list.typing {
+            list.push_str(&format!("|Find {}{}", typing.text, if typing.selected { " (selected)" } else { "" }));
+        }
+        for line in &scene.list.lines {
+            let note = match &line.note {
+                Some(note) => format!(" {}", note),
+                None => String::new(),
+            };
+            let selected = if line.selected { "*" } else { "" };
+            list.push_str(&format!("|{}{} {}{} {}", selected, line.number, line.name, note, line.length));
+        }
+        if list != self.list {
+            println!("{}", list);
+            self.list = list;
+        }
+        let current = scene.list.lines.iter().find(|line| line.mark == Mark::Current);
+        let lit = format!("lit {}", current.map_or("-", |line| line.number.as_str()));
+        if lit != self.lit {
+            println!("{}", lit);
+            self.lit = lit;
+        }
+        let mut popup = String::from("popup");
+        if let Some(open) = &scene.list.popup {
+            for item in open.stack.items() {
+                popup.push_str(&format!(" {}", item.name));
+            }
+            for (name, keys) in open.fly.iter().flat_map(|(_, rows)| rows) {
+                popup.push_str(&format!("|{} {}", name, keys));
+            }
+        }
+        if popup != self.popup {
+            println!("{}", popup);
+            self.popup = popup;
+        }
+        let mut finder = String::from("finder");
+        if let Some(open) = &controls.finder {
+            let scene = FinderScene::now(open, playlist, controls.types_in_finder());
+            finder.push_str(&format!(" ({} of {}) {}|Find {}{}", scene.found.0, scene.found.1, scene.note, scene.text.text, if scene.text.selected { " (selected)" } else { "" }));
+            for (line, song) in scene.lines.iter().zip(open.on_screen()) {
+                let place = playlist.songs().place(song).map_or(0, |place| place + 1);
+                let chosen = if line.mark == Mark::Chosen { " <" } else { "" };
+                finder.push_str(&format!("|{} {} {}{}", place, line.name, line.note.as_deref().unwrap_or(""), chosen));
+            }
+        }
+        if finder != self.finder {
+            println!("{}", finder);
+            self.finder = finder;
+        }
+        let song = format!("song {}: {}", scene.player.place, scene.player.title);
+        if song != self.song {
+            println!("{}", song);
+            self.song = song;
+        }
+        if scene.player.headline != self.headline {
+            println!("headline {}", scene.player.headline);
+            self.headline = scene.player.headline.clone();
+        }
+        let skins = &controls.skins;
+        let look = match &skins.problem {
+            _ if skins.loading() => String::from("look loading"),
+            Some(problem) => format!("look {}: {}", skins.name(skins.chosen()), problem.words()),
+            None => format!("look {} at {}x{}", skins.name(skins.chosen()), controls.layout.window(controls.dock.shape.apart).0, controls.layout.window(controls.dock.shape.apart).1),
+        };
+        if look != self.look {
+            println!("{}", look);
+            self.look = look;
+        }
+        if scene.player.balance != self.balance {
+            println!("balance {}", scene.player.balance);
+            self.balance = scene.player.balance;
+        }
+        let shape = &controls.dock.shape;
+        let how = match shape.list {
+            Shown::Open => "open",
+            Shown::Bar => "bar",
+            Shown::Closed => "closed",
+        };
+        let list = controls.layout.list;
+        let place = controls.dock.place;
+        let dock = if shape.apart {
+            format!("dock {},{} {} {}x{}", place.0, place.1, how, list.w, list.h)
+        } else if shape.taller != 0 {
+            format!("dock under {} {}x{}", how, list.w, list.h)
+        } else {
+            format!("dock under {}", how)
+        };
+        // While it is being pulled off, only the end of that is news.
+        if dock != self.dock && !controls.is_pulling() {
+            println!("{}", dock);
+            self.dock = dock;
+        }
+        let even = match playlist.even_gain() {
+            _ if !playlist.even() => String::from("even off"),
+            Some(gain) => format!("even {:.6}", gain),
+            None => self.even.clone(),
+        };
+        if even != self.even {
+            println!("{}", even);
+            self.even = even;
+        }
+        let shape = match (scene.player.shape, scene.player.wave.iter().min(), scene.player.wave.iter().max()) {
+            (Shape::Bars, _, _) => String::from("shape bars"),
+            (Shape::Off, _, _) => String::from("shape off"),
+            (Shape::Wave, Some(top), Some(bottom)) => format!("shape wave {} to {} from {}", top, bottom, scene.player.wave[0]),
+            (Shape::Wave, _, _) => String::from("shape wave"),
+        };
+        if shape != self.shape {
+            println!("{}", shape);
+            self.shape = shape;
+        }
+        let state = playlist.state();
+        let length = match playlist.length() {
+            Some(seconds) => format!("{:.0}", seconds),
+            None => String::from("?"),
+        };
+        let shuffle = if scene.both.shuffle { " shuffle" } else { "" };
+        let repeat = if scene.both.repeat { " repeat" } else { "" };
+        let left = if scene.player.time.starts_with("-") { " left" } else { "" };
+        let now = format!("{} at volume {} of {}{}{}{}", state.words(), playlist.volume(), length, shuffle, repeat, left);
+        let line = format!("{:.1} {}", playlist.seconds(), now);
+        // While it plays, the time alone is no news.
+        let news = if state == State::Paused { line.clone() } else { now };
+        if news != self.state {
+            println!("{}", line);
+            self.state = news;
+        }
+        match state {
+            State::Ended if self.stays => {
+                let ended = format!("ended, and shows {}", scene.player.time);
+                if ended != self.ended {
+                    println!("{}", ended);
+                    self.ended = ended;
+                }
+                Ok(false)
+            }
+            // If another song followed, it would be on by now.
+            State::Ended => {
+                println!("{} gaps", playlist.gaps());
+                Ok(true)
+            }
+            State::Failed(_) if self.stays => Ok(false),
+            State::Failed(problem) => Err(String::from(problem.words())),
+            _ => Ok(false),
+        }
+    }
+}

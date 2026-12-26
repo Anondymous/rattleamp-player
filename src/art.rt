@@ -1,0 +1,208 @@
+//! The pictures made of smooth shapes: the keys and their signs, and the snake. They are
+//! painted once, when the program starts, as painting takes a while. Each window then gets copies.
+
+use crate::look;
+use crate::sdl::{Color, Picture, Rect, Window};
+use crate::shapes::{Canvas, Mask, Point, curve, moved, rounded};
+
+/// How far a key's dark ring reaches around it.
+pub const RING: i32 = 2;
+/// How far the head's picture starts before the end of the body.
+pub const NECK: i32 = 4;
+
+/// A key's looks when it is up and when it is pressed.
+pub struct KeyArt<T> { pub up: T, pub down: T }
+
+/// All of them, painted (`Art<Canvas>`) or ready for one window (`Art<Picture>`).
+pub struct Art<T> {
+    pub scales: T,
+    pub tail: T,
+    pub head: T,
+    pub key: KeyArt<T>,
+    pub red_key: KeyArt<T>,
+    pub grip: T,
+    pub menu: T,
+    pub mini: T,
+    pub whole: T,
+    pub minimize: T,
+    pub close: T,
+    pub previous: T,
+    pub play: T,
+    pub pause: T,
+    pub stop: T,
+    pub next: T,
+    pub eject: T,
+    pub red_play: T,
+    pub red_pause: T,
+}
+
+impl Art<Canvas> {
+    pub fn paint() -> Art<Canvas> {
+        Art {
+            scales: scales(),
+            tail: tail(),
+            head: head(),
+            key: key(look::KEY, look::CASE_LIGHT, look::CASE_DARK),
+            red_key: key(look::RED, look::RED_LIGHT, look::RED_DARK),
+            grip: grip(),
+            menu: lines(&look::MENU_SIGN),
+            mini: lines(&look::MINI_SIGN),
+            whole: lines(&look::WHOLE_SIGN),
+            minimize: lines(&look::MINIMIZE_SIGN),
+            close: lines(&look::CLOSE_SIGN),
+            previous: sign(&look::PREVIOUS_SIGN, look::INK),
+            play: sign(&look::PLAY_SIGN, look::INK),
+            pause: sign(&look::PAUSE_SIGN, look::INK),
+            stop: sign(&look::STOP_SIGN, look::INK),
+            next: sign(&look::NEXT_SIGN, look::INK),
+            eject: sign(&look::EJECT_SIGN, look::INK),
+            red_play: sign(&look::PLAY_SIGN, look::PALE),
+            red_pause: sign(&look::PAUSE_SIGN, look::PALE),
+        }
+    }
+
+    /// Copies for this window.
+    pub fn copy_for(&self, window: &Window) -> Result<Art<Picture>, String> {
+        let copy = |canvas: &Canvas| window.picture(canvas.w as i32, canvas.h as i32, &canvas.pixels);
+        let both = |key: &KeyArt<Canvas>| -> Result<KeyArt<Picture>, String> { Ok(KeyArt { up: copy(&key.up)?, down: copy(&key.down)? }) };
+        Ok(Art {
+            scales: copy(&self.scales)?,
+            tail: copy(&self.tail)?,
+            head: copy(&self.head)?,
+            key: both(&self.key)?,
+            red_key: both(&self.red_key)?,
+            grip: copy(&self.grip)?,
+            menu: copy(&self.menu)?,
+            mini: copy(&self.mini)?,
+            whole: copy(&self.whole)?,
+            minimize: copy(&self.minimize)?,
+            close: copy(&self.close)?,
+            previous: copy(&self.previous)?,
+            play: copy(&self.play)?,
+            pause: copy(&self.pause)?,
+            stop: copy(&self.stop)?,
+            next: copy(&self.next)?,
+            eject: copy(&self.eject)?,
+            red_play: copy(&self.red_play)?,
+            red_pause: copy(&self.red_pause)?,
+        })
+    }
+}
+
+/// The same area with the dark ring that goes around most things.
+pub fn around(area: Rect) -> Rect {
+    Rect { x: area.x - RING, y: area.y - RING, w: area.w + 2 * RING, h: area.h + 2 * RING }
+}
+
+/// Draws a key in this area, with its dark ring around it. The corners are as painted, and the rest is stretched,
+/// which nobody can see, as it is even in that direction.
+pub fn draw_key(window: &Window, face: &Picture, area: Rect) {
+    let corner = look::KEY_CORNER;
+    let whole = around(area);
+    let parts = |start: i32, size: i32| [(start, corner), (start + corner, size - 2 * corner), (start + size - corner, corner)];
+    for ((from_y, from_h), (y, h)) in parts(0, face.h).into_iter().zip(parts(whole.y, whole.h)) {
+        for ((from_x, from_w), (x, w)) in parts(0, face.w).into_iter().zip(parts(whole.x, whole.w)) {
+            window.stamp_scaled(face, Rect { x: from_x, y: from_y, w: from_w, h: from_h }, Rect { x, y, w, h });
+        }
+    }
+}
+
+/// The pattern on the snake's body: a row of diamonds, each with a smaller one in it.
+fn scales() -> Canvas {
+    let (w, h) = (24, look::SEEK_BAR.h as usize);
+    // Enough to cover the longest body.
+    let count = look::SEEK_BAR.w as usize / w + 1;
+    let mut canvas = Canvas::new(count * w, h);
+    canvas.fill(&rounded(0.0, 0.0, (count * w) as f64, h as f64, 0.0), look::GOLD);
+    let (rx, ry) = (w as f64 / 2.0 - 1.0, h as f64 / 2.0 - 2.0);
+    for i in 0..count {
+        let middle = ((i * w) as f64 + w as f64 / 2.0, h as f64 / 2.0);
+        canvas.fill(&diamond(middle, rx, ry), look::RED_DARK);
+        canvas.fill(&diamond(middle, rx * 0.4, ry * 0.4), look::CREAM);
+    }
+    canvas
+}
+
+fn diamond(middle: Point, rx: f64, ry: f64) -> [Point; 4] {
+    let (x, y) = middle;
+    [(x, y - ry), (x + rx, y), (x, y + ry), (x - rx, y)]
+}
+
+fn key(face: Color, light: Color, dark: Color) -> KeyArt<Canvas> {
+    KeyArt { up: face_of(face, light, dark), down: face_of(face, dark, light) }
+}
+
+/// A key with a dark ring. One color lights its top and left edges, and another its bottom and right.
+fn face_of(face: Color, top_left: Color, bottom_right: Color) -> Canvas {
+    let (ring, whole) = (RING as f64, look::KEY_FACE as f64);
+    let mut canvas = Canvas::new(look::KEY_FACE as usize, look::KEY_FACE as usize);
+    let shape = rounded(ring, ring, whole - 2.0 * ring, whole - 2.0 * ring, 5.0);
+    canvas.fill(&rounded(0.0, 0.0, whole, whole, 7.0), look::INK);
+    canvas.fill(&shape, face);
+    let whole = Mask::fill(canvas.w, canvas.h, &shape);
+    let edge = |by: f64| whole.without(&Mask::fill(canvas.w, canvas.h, &moved(&shape, by, by)));
+    let (lower, upper) = (edge(-2.0), edge(2.0));
+    canvas.paint(&lower, bottom_right);
+    canvas.paint(&upper, top_left);
+    canvas
+}
+
+fn sign(shapes: &[&[Point]], color: Color) -> Canvas {
+    let mut canvas = Canvas::new(look::SIGN as usize, look::SIGN as usize);
+    for shape in shapes {
+        canvas.fill(shape, color);
+        // This rounds its corners.
+        canvas.outline(shape, 2.0, color);
+    }
+    canvas
+}
+
+/// Slanted lines for the corner by which the list is made larger.
+fn grip() -> Canvas {
+    let side = look::GRIP as f64;
+    let mut canvas = Canvas::new(look::GRIP as usize, look::GRIP as usize);
+    for line in 1..look::GRIP_LINES + 1 {
+        let far = (line * look::GRIP_EVERY) as f64;
+        let end = side - look::GRIP_IN;
+        canvas.line(&[(end - far, end), (end, end - far)], look::GRIP_LINE, look::CASE_DARK);
+    }
+    canvas
+}
+
+fn lines(lines: &[&[Point]]) -> Canvas {
+    let mut canvas = Canvas::new(look::SMALL_SIGN as usize, look::SMALL_SIGN as usize);
+    for line in lines {
+        canvas.line(line, 2.5, look::INK);
+    }
+    canvas
+}
+
+/// The rattle.
+fn tail() -> Canvas {
+    let mut canvas = Canvas::new(34, 28);
+    for (x, y, w, h) in [(1.0, 10.0, 8.0, 8.0), (8.0, 8.0, 8.0, 12.0), (15.0, 6.0, 9.0, 16.0), (23.0, 4.0, 10.0, 20.0)] {
+        let shape = rounded(x, y, w, h, 3.0);
+        canvas.fill(&shape, look::CREAM);
+        canvas.outline(&shape, 2.0, look::INK);
+    }
+    canvas
+}
+
+fn head() -> Canvas {
+    let mut canvas = Canvas::new(60, 36);
+    let neck = NECK as f64;
+    let mut shape = vec![(-2.0, 9.0)];
+    curve(&mut shape, (6.0, 9.0), (8.0, 3.0), (18.0, 3.0));
+    curve(&mut shape, (29.0, 3.0), (38.0, 11.0), (38.0, 18.0));
+    curve(&mut shape, (38.0, 25.0), (29.0, 33.0), (18.0, 33.0));
+    curve(&mut shape, (8.0, 33.0), (6.0, 27.0), (-2.0, 27.0));
+    let shape = moved(&shape, neck, 0.0);
+    let tongue = [(36.0, 18.0), (45.0, 18.0), (53.0, 13.0), (45.0, 18.0), (53.0, 23.0)];
+    canvas.line(&moved(&tongue, neck, 0.0), 3.0, look::RED);
+    canvas.fill(&shape, look::GOLD);
+    canvas.outline(&shape, 2.0, look::INK);
+    // The eye, and the light in it.
+    canvas.line(&[(22.0 + neck, 12.0)], 7.0, look::INK);
+    canvas.line(&[(23.0 + neck, 11.0)], 2.2, look::PALE);
+    canvas
+}

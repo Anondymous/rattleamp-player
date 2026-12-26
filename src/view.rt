@@ -1,0 +1,574 @@
+//! Draws the scene in Rattleamp's own look.
+
+use crate::art::{Art, NECK, RING, around, draw_key};
+use crate::controls::{Key, Sliding, Spot};
+use crate::dock::{DockShape, Shown};
+use crate::layout::{Layout, ScrollBar};
+use crate::look::{self, ListPlaces};
+use crate::menu::Stack;
+use crate::scene::{Both, Line, ListScene, Mark, PlayerScene, PopupScene, Sign, Typed};
+use crate::shapes::Canvas;
+use crate::spectrum::Shape;
+use crate::sdl::{Color, Font, Picture, Rect, Window};
+use crate::texts::{Side, Texts};
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Style {
+    Name,
+    Title,
+    Note,
+    Quiet,
+    Row,
+    /// In this one of the sizes in `look::TIME_SIZES`.
+    Time(usize),
+}
+
+/// Each has its font at the same place in the list of fonts.
+const STYLES: [Style; 9] = [
+    Style::Name, Style::Title, Style::Note, Style::Quiet, Style::Row, Style::Time(0), Style::Time(1), Style::Time(2), Style::Time(3),
+];
+
+impl Style {
+    fn file_and_size(self) -> (&'static str, i32) {
+        match self {
+            Style::Name => (look::BOLD, look::NAME_SIZE),
+            Style::Title => (look::SEMI_BOLD, look::TITLE_SIZE),
+            Style::Note => (look::SEMI_BOLD, look::NOTE_SIZE),
+            Style::Quiet => (look::MEDIUM, look::NOTE_SIZE),
+            Style::Row => (look::MEDIUM, look::ROW_SIZE),
+            Style::Time(which) => (look::SEMI_BOLD, look::TIME_SIZES[which]),
+        }
+    }
+
+    pub fn font(self) -> usize {
+        STYLES.iter().position(|style| *style == self).unwrap_or(0)
+    }
+}
+
+/// The font for each style. `folder` holds the files.
+pub fn fonts(window: &Window, folder: &str) -> Result<Vec<Font>, String> {
+    let mut fonts = Vec::new();
+    for style in STYLES {
+        let (file, size) = style.file_and_size();
+        fonts.push(Font::open(window, &format!("{}/{}", folder, file), size)?);
+    }
+    Ok(fonts)
+}
+
+/// Where a song's name, turn and length go in its row: how wide the name can be, and where the others end.
+pub struct Columns { pub name_width: i32, pub turn_x: i32, pub length_x: i32 }
+
+/// Rattleamp's own look, in one window. If the list has a window of its own, that has another one of these.
+pub struct View {
+    texts: Texts,
+    art: Art<Picture>,
+    shape: DockShape,
+    places: ListPlaces,
+    /// With how far the title had moved on.
+    drawn_player: Option<(PlayerScene, Both, i32)>,
+    drawn_list: Option<(ListScene, Both)>,
+}
+
+impl View {
+    /// `folder` holds the fonts.
+    pub fn new(window: &Window, folder: &str, art: &Art<Canvas>, shape: &DockShape) -> Result<View, String> {
+        Ok(View {
+            texts: Texts::new(fonts(window, folder)?),
+            art: art.copy_for(window)?,
+            shape: *shape,
+            places: ListPlaces::new(shape),
+            drawn_player: None,
+            drawn_list: None,
+        })
+    }
+
+    pub fn set_shape(&mut self, shape: &DockShape) {
+        self.shape = *shape;
+        self.places = ListPlaces::new(shape);
+        self.texts.keep_for(self.places.rows);
+        self.forget();
+    }
+
+    /// Makes the next `draw` draw, even if nothing has changed.
+    pub fn forget(&mut self) {
+        self.drawn_player = None;
+        self.drawn_list = None;
+    }
+
+    /// Draws the parts that are given, if they have changed.
+    pub fn draw(&mut self, window: &Window, layout: &Layout, player: Option<PlayerScene>, list: Option<ListScene>, both: Both, since: u128) {
+        // The list's own window starts where the list does.
+        let top = if player.is_some() { 0 } else { layout.list.y };
+        let mut new = false;
+        if let Some(player) = player {
+            let moved = if player.moves { self.title_moved(window, &player.headline, since) } else { 0 };
+            let player = (player, both, moved);
+            for area in self.changed(layout, &player) {
+                window.draw_in(area, top);
+                case(window, layout.player);
+                self.player_part(window, layout, &player.0, &both, moved);
+                if both.glows {
+                    glow(window, layout.player);
+                }
+                new = true;
+            }
+            self.drawn_player = Some(player);
+        }
+        if let Some(list) = list {
+            let list = (list, both);
+            if self.shape.list != Shown::Closed && self.drawn_list.as_ref() != Some(&list) {
+                window.draw_in(layout.list, top);
+                case(window, layout.list);
+                self.list_part(window, layout, &list.0, &both);
+                if both.glows {
+                    glow(window, layout.list);
+                }
+                self.drawn_list = Some(list);
+                new = true;
+            }
+        }
+        if new {
+            window.show();
+        }
+    }
+
+    /// The parts of the player to draw again. While a song plays only small ones change, many times a second.
+    fn changed(&mut self, layout: &Layout, now: &(PlayerScene, Both, i32)) -> Vec<Rect> {
+        let (mut scene, both, moved) = match self.drawn_player.take() {
+            Some(before) if before == *now => return Vec::new(),
+            Some(before) if !self.shape.mini => before,
+            _ => return vec![layout.player],
+        };
+        let mut areas = Vec::new();
+        if scene.bars != now.0.bars || scene.wave != now.0.wave || scene.time != now.0.time {
+            areas.push(look::DISPLAY);
+        }
+        if moved != now.2 {
+            areas.push(look::SONG_DISPLAY);
+        }
+        if scene.seek_step != now.0.seek_step {
+            let (snake, h) = (look::SEEK_BAR, self.art.head.h.max(self.art.tail.h).max(look::SEEK_BAR.h + 4));
+            areas.push(Rect { x: 0, y: snake.y + snake.h / 2 - h / 2, w: layout.player.w, h });
+        }
+        // Those were the only things that may differ. If anything else does, all of it is drawn.
+        scene.bars = now.0.bars.clone();
+        scene.wave = now.0.wave.clone();
+        scene.time = now.0.time.clone();
+        scene.clock = now.0.clock;
+        scene.seek_step = now.0.seek_step;
+        if scene == now.0 && both == now.1 { areas } else { vec![layout.player] }
+    }
+
+    /// How many pixels the title has moved on by now. One that fits stays still.
+    fn title_moved(&mut self, window: &Window, headline: &str, since: u128) -> i32 {
+        if self.shape.mini || self.title_fits(headline) {
+            return 0;
+        }
+        match self.long_title(window, headline) {
+            Some(picture) => (since / look::TITLE_EVERY % picture.w as u128) as i32,
+            None => 0,
+        }
+    }
+
+    fn title_fits(&self, headline: &str) -> bool {
+        self.texts.fit(Style::Title.font(), headline, look::TITLE_WIDTH).as_str() == headline
+    }
+
+    /// The title and the gap after it.
+    fn long_title(&mut self, window: &Window, headline: &str) -> Option<&Picture> {
+        self.texts.picture(window, Style::Title.font(), look::SCREEN_INK, &format!("{}{}", headline, look::TITLE_GAP))
+    }
+
+    fn player_part(&mut self, window: &Window, layout: &Layout, scene: &PlayerScene, both: &Both, moved: i32) {
+        if self.shape.mini {
+            panel(window, look::MINI_DISPLAY, look::SCREEN, look::SCREEN_SHADE);
+            self.text(window, Style::Title, look::SCREEN_INK, Side::Right, look::MINI_TIME, &scene.time);
+            let title = self.texts.fit(Style::Row.font(), &scene.title, look::MINI_TITLE_WIDTH);
+            self.text(window, Style::Row, look::INK, Side::Left, look::MINI_TITLE, &title);
+        } else {
+            self.text(window, Style::Name, look::INK, Side::Middle, look::NAME, "Rattleamp");
+            self.display(window, scene, both);
+            self.song_display(window, scene, moved);
+            self.slider(window, look::VOLUME, layout.volume.area, scene.volume_step, both.sliding == Some(Sliding::Volume));
+            self.slider(window, look::BALANCE, layout.balance.area, scene.balance_step, both.sliding == Some(Sliding::Balance));
+            self.snake(window, scene.seek_step);
+        }
+        let keys: &[(Key, Rect)] = if self.shape.mini { &look::MINI_KEYS } else { &look::PLAYER_KEYS };
+        for (key, area) in keys {
+            let on = match *key {
+                Key::Even => Some(scene.even),
+                Key::ListSwitch => Some(self.shape.list != Shown::Closed),
+                Key::Shuffle => Some(both.shuffle),
+                Key::Repeat => Some(both.repeat),
+                _ => None,
+            };
+            self.key(window, both, *key, *area, on);
+        }
+    }
+
+    fn list_part(&mut self, window: &Window, layout: &Layout, scene: &ListScene, both: &Both) {
+        let bar = self.places.bar;
+        let line = look::Line { y: bar.y + look::LIST_BAR_WORDS.y, ..look::LIST_BAR_WORDS };
+        if self.shape.list == Shown::Bar {
+            let end = bar.w - look::LIST_BAR_TIME_IN;
+            self.text(window, Style::Row, look::INK, Side::Right, look::Line { x: end, ..line }, &scene.length);
+            let song = self.texts.fit(Style::Row.font(), &scene.song, end - look::LIST_BAR_TIME_ROOM);
+            self.text(window, Style::Row, look::INK, Side::Left, line, &song);
+        } else {
+            self.text(window, Style::Name, look::INK, Side::Middle, look::Line { x: bar.w / 2, ..line }, "Playlist");
+            self.list(window, scene);
+            if let Some(bar) = &layout.scroll {
+                draw_scroll_bar(window, &self.art, bar, scene.scroll_step, both.sliding == Some(Sliding::Scroll));
+            }
+            self.summary(window, scene);
+            let corner = self.places.grip;
+            window.stamp(&self.art.grip, corner.x, corner.y, corner.h);
+        }
+        for i in 0..self.places.keys.len() {
+            let (key, area) = self.places.keys[i];
+            self.key(window, both, key, area, None);
+        }
+        if let Some(popup) = &scene.popup {
+            self.popup(window, layout, popup);
+        }
+    }
+
+    /// The keys that a key under the list has opened, and the list beside one of them.
+    fn popup(&mut self, window: &Window, layout: &Layout, scene: &PopupScene) {
+        for (i, (item, area)) in scene.stack.items().iter().zip(layout.stack_items(scene.stack)).enumerate() {
+            let down = scene.over == Some(Spot::Item(i)) || scene.fly.as_ref().is_some_and(|(open, _)| *open == i);
+            draw_key(window, if down { &self.art.key.down } else { &self.art.key.up }, area);
+            let line = look::Line { x: area.x + area.w / 2, y: area.y, h: area.h };
+            self.text(window, Style::Note, look::INK, Side::Middle, line, item.name);
+        }
+        if let Some((item, rows)) = &scene.fly {
+            for (i, ((name, keys), area)) in rows.iter().zip(layout.fly_rows(scene.stack, *item)).enumerate() {
+                window.fill(around(area), look::INK);
+                window.fill(area, if scene.over == Some(Spot::Row(i)) { look::GOLD } else { look::KEY });
+                let line = |x: i32| look::Line { x, y: area.y, h: area.h };
+                self.text(window, Style::Note, look::INK, Side::Left, line(area.x + look::FLY_IN), name);
+                self.text(window, Style::Quiet, look::INK, Side::Right, line(area.x + area.w - look::FLY_IN), keys);
+            }
+        }
+    }
+
+    fn summary(&mut self, window: &Window, scene: &ListScene) {
+        let area = self.places.summary;
+        panel(window, area, look::SCREEN, look::SCREEN_SHADE);
+        let summary = self.texts.fit(Style::Note.font(), &scene.summary, area.w - 2 * look::SUMMARY_SIDE);
+        let line = look::Line { x: area.x + area.w - look::SUMMARY_SIDE, y: area.y, h: area.h };
+        self.text(window, Style::Note, look::SCREEN_INK, Side::Right, line, &summary);
+    }
+
+    /// At the left: whether it plays, the time, and the bars or the wave.
+    fn display(&mut self, window: &Window, scene: &PlayerScene, both: &Both) {
+        panel(window, look::DISPLAY, look::SCREEN, look::SCREEN_SHADE);
+        let state = match both.state {
+            Sign::Playing => &self.art.play,
+            Sign::Paused => &self.art.pause,
+            Sign::Stopped => &self.art.stop,
+        };
+        window.stamp(state, look::STATE.x, look::STATE.y, look::STATE.h);
+        self.time(window, &scene.time);
+        match scene.shape {
+            Shape::Bars => bars(window, &scene.bars),
+            Shape::Wave => wave(window, &scene.wave),
+            Shape::Off => {}
+        }
+    }
+
+    /// At the right: the song, and what kind of sound it has.
+    fn song_display(&mut self, window: &Window, scene: &PlayerScene, moved: i32) {
+        panel(window, look::SONG_DISPLAY, look::SCREEN, look::SCREEN_SHADE);
+        let line = look::TITLE;
+        if self.title_fits(&scene.headline) {
+            self.text(window, Style::Title, look::SCREEN_INK, Side::Left, line, &scene.headline);
+        } else if let Some(picture) = self.long_title(window, &scene.headline) {
+            // As often as it takes to fill the line.
+            let (mut x, mut from) = (0, moved);
+            while x < look::TITLE_WIDTH && picture.w > 0 {
+                let left = look::TITLE_WIDTH - x;
+                let w = if picture.w - from < left { picture.w - from } else { left };
+                window.stamp_part(picture, Rect { x: from, y: 0, w, h: picture.h }, line.x + x, line.y + (line.h - picture.h) / 2);
+                x += w;
+                from = 0;
+            }
+        }
+        if let Some(kind) = &scene.kind {
+            if let Some(kilobits) = kind.kilobits {
+                self.text(window, Style::Note, look::SCREEN_INK, Side::Left, look::KILOBITS, &format!("{} kbit", kilobits));
+            }
+            self.text(window, Style::Note, look::SCREEN_INK, Side::Left, look::KILOHERTZ, &format!("{} kHz", kind.kilohertz));
+        }
+        let channels = scene.kind.as_ref().map(|kind| kind.channels);
+        for (count, line, word) in [(1, look::MONO, "Mono"), (2, look::STEREO, "Stereo")] {
+            let ink = if channels == Some(count) { look::SCREEN_INK } else { look::SCREEN_SHADE };
+            self.text(window, Style::Note, ink, Side::Right, line, word);
+        }
+    }
+
+    /// Every digit gets the same width, so that the time doesn't wobble as it changes.
+    fn time(&mut self, window: &Window, time: &str) {
+        for size in 0..look::TIME_SIZES.len() {
+            let mut widths = Vec::new();
+            let mut total = 0;
+            for letter in time.chars() {
+                let widest = if letter.is_ascii_digit() { '0' } else { letter };
+                let width = self.time_letter(window, size, widest).map_or(0, |picture| picture.w);
+                widths.push(width);
+                total += width;
+            }
+            if total > look::TIME_WIDTH && size + 1 < look::TIME_SIZES.len() {
+                continue;
+            }
+            let mut left = look::TIME.x - total;
+            for (letter, width) in time.chars().zip(widths) {
+                if let Some(picture) = self.time_letter(window, size, letter) {
+                    window.stamp(picture, left + (width - picture.w) / 2, look::TIME.y, look::TIME.h);
+                }
+                left += width;
+            }
+            return;
+        }
+    }
+
+    fn time_letter(&mut self, window: &Window, size: usize, letter: char) -> Option<&Picture> {
+        self.texts.picture(window, Style::Time(size).font(), look::SCREEN_INK, &format!("{}", letter))
+    }
+
+    fn snake(&self, window: &Window, done: i32) {
+        groove(window, look::SEEK_GROOVE);
+        let body = Rect { w: done, ..look::SEEK_BAR };
+        let (tail, head) = (&self.art.tail, &self.art.head);
+        let middle = body.y + body.h / 2;
+        window.stamp(tail, look::SEEK_GROOVE.x, middle - tail.h / 2, tail.h);
+        window.fill(Rect { x: body.x - 2, y: body.y - 2, w: body.w + 4, h: body.h + 4 }, look::INK);
+        window.stamp_part(&self.art.scales, Rect { x: 0, y: 0, w: done, h: body.h }, body.x, body.y);
+        window.stamp(head, body.x + done - NECK, middle - head.h / 2, head.h);
+    }
+
+    /// A groove with a knob, which is this many steps from the left end of `area`.
+    fn slider(&self, window: &Window, area: Rect, reach: Rect, step: i32, held: bool) {
+        groove(window, area);
+        let knob = Rect { x: area.x + step, y: reach.y, ..look::KNOB };
+        draw_key(window, if held { &self.art.key.down } else { &self.art.key.up }, knob);
+    }
+
+    fn list(&mut self, window: &Window, scene: &ListScene) {
+        panel(window, self.places.panel, look::LIST, look::LIST_SHADE);
+        let (length_x, turn_x) = (self.places.length_x, self.places.turn_x);
+        let typing_width = length_x - look::ROW_NAME_X;
+        let mut row = self.places.row;
+        if let Some((typing, hint)) = &scene.typing {
+            let line = look::Line { x: look::ROW_NAME_X, y: row.y, h: row.h };
+            if typing.text.is_empty() {
+                self.text(window, Style::Row, look::UNLIT, Side::Left, line, hint);
+            } else {
+                draw_typed(window, &mut self.texts, typing, true, line, typing_width);
+            }
+            let under = row.y + row.h - 2 * look::TYPING_LINE;
+            window.fill(Rect { x: look::ROW_NAME_X, y: under, w: typing_width, h: look::TYPING_LINE }, look::GOLD);
+            row.y += row.h;
+        }
+        let columns = Columns { name_width: self.places.name_width, turn_x, length_x };
+        draw_lines(window, &mut self.texts, &scene.lines, row, &columns);
+        row.y += row.h * scene.lines.len() as i32;
+        let after = look::Line { x: look::ROW_NAME_X, y: row.y, h: row.h };
+        self.text(window, Style::Row, look::CREAM, Side::Left, after, &scene.message);
+    }
+
+    /// `on` is for keys with a lamp.
+    fn key(&mut self, window: &Window, scene: &Both, key: Key, area: Rect, on: Option<bool>) {
+        let pressed = scene.pressed == Some(key);
+        // What is on a key moves with it.
+        let by = if pressed { 1 } else { 0 };
+        let playing = scene.state == Sign::Playing;
+        let art = &self.art;
+        let sign = match key {
+            Key::Menu => Some(&art.menu),
+            Key::Mini => Some(if self.shape.mini { &art.whole } else { &art.mini }),
+            Key::ListBar => Some(if self.shape.list == Shown::Bar { &art.whole } else { &art.mini }),
+            Key::Minimize => Some(&art.minimize),
+            Key::Close | Key::ListClose => Some(&art.close),
+            Key::Previous => Some(&art.previous),
+            Key::Play => Some(if playing { &art.red_pause } else { &art.red_play }),
+            Key::PlayAgain => Some(&art.red_play),
+            Key::Pause => Some(&art.pause),
+            Key::Stop => Some(&art.stop),
+            Key::Next => Some(&art.next),
+            Key::Folder => Some(&art.eject),
+            _ => None,
+        };
+        let face = if key == Key::Play || key == Key::PlayAgain { &art.red_key } else { &art.key };
+        draw_key(window, if pressed { &face.down } else { &face.up }, area);
+        if let Some(sign) = sign {
+            draw_sign(window, sign, area, pressed);
+            return;
+        }
+        let word = match key {
+            Key::Shuffle => "Shuffle",
+            Key::Repeat => "Repeat",
+            Key::Even => "Even",
+            Key::ListSwitch => "PL",
+            Key::Stack(Stack::Add) => "Add",
+            Key::Stack(Stack::Remove) => "Remove",
+            Key::Stack(Stack::Select) => "Select",
+            Key::Stack(Stack::Misc) => "Misc",
+            Key::Stack(Stack::List) => "List",
+            _ => "",
+        };
+        let mut middle = area.x + area.w / 2 + by;
+        if let Some(on) = on {
+            // The lamp and the word are in the middle together.
+            let width = self.texts.picture(window, Style::Note.font(), look::INK, word).map_or(0, |picture| picture.w);
+            let taken = look::LAMP + look::LAMP_GAP;
+            middle += taken / 2;
+            let lamp = Rect { x: middle - width / 2 - taken, y: area.y + (area.h - look::LAMP) / 2 + by, w: look::LAMP, h: look::LAMP };
+            window.fill(around(lamp), look::INK);
+            window.fill(lamp, if on { look::RED } else { look::UNLIT });
+        }
+        let line = look::Line { x: middle, y: area.y + by, h: area.h };
+        self.text(window, Style::Note, look::INK, Side::Middle, line, word);
+    }
+
+    fn text(&mut self, window: &Window, style: Style, color: Color, side: Side, line: look::Line, text: &str) {
+        self.texts.draw(window, style.font(), color, side, line, text);
+    }
+}
+
+pub fn draw_scroll_bar(window: &Window, art: &Art<Picture>, bar: &ScrollBar, step: i32, held: bool) {
+    groove(window, bar.area);
+    let knob = Rect { y: bar.area.y + step, h: bar.knob, ..bar.area };
+    draw_key(window, if held { &art.key.down } else { &art.key.up }, knob);
+}
+
+/// A sign in the middle of a key. It moves with a pressed one.
+pub fn draw_sign(window: &Window, sign: &Picture, area: Rect, pressed: bool) {
+    let by = if pressed { 1 } else { 0 };
+    window.stamp(sign, area.x + (area.w - sign.w) / 2 + by, area.y + by, area.h);
+}
+
+/// Songs, or whatever else a list is of, one under the other from this row on.
+pub fn draw_lines(window: &Window, texts: &mut Texts, lines: &[Line], first: Rect, columns: &Columns) {
+    let mut row = first;
+    let font = Style::Row.font();
+    for line in lines {
+        if line.selected {
+            window.fill(row, look::SELECTED);
+        } else if line.queued {
+            window.fill(row, look::QUEUED);
+        }
+        let ink = match line.mark {
+            Mark::Plain => look::CREAM,
+            Mark::Damaged => look::BAD,
+            // Selected songs all look alike. Of these, the one that is on has golden letters.
+            Mark::Current if line.selected => look::GOLD,
+            Mark::Current | Mark::Chosen => {
+                window.fill(row, look::GOLD);
+                look::LIST
+            }
+        };
+        if line.selected {
+            window.fill(Rect { w: look::SELECTED_EDGE, ..row }, look::CREAM);
+        }
+        let at = |x: i32| look::Line { x, y: row.y, h: row.h };
+        let mut room = columns.name_width;
+        if let Some(note) = &line.note {
+            room -= if note.len() > look::ROW_TURN_LETTERS { look::ROW_STOP_ROOM } else { look::ROW_TURN_ROOM };
+            let on_gold = line.mark == Mark::Chosen || line.mark == Mark::Current && !line.selected;
+            let ink = if on_gold { ink } else { look::GOLD };
+            texts.draw(window, font, ink, Side::Right, at(columns.turn_x), note);
+        }
+        let name = match line.number.as_str() {
+            "" => line.name.clone(),
+            ">" => format!("> {}", line.name),
+            number => format!("{}. {}", number, line.name),
+        };
+        let name = texts.fit(font, &name, room);
+        texts.draw(window, font, ink, Side::Left, at(look::ROW_NAME_X), &name);
+        texts.draw(window, font, ink, Side::Right, at(columns.length_x), &line.length);
+        row.y += row.h;
+    }
+}
+
+/// The window's body: a dark ring, and edges lit from the top left.
+pub fn case(window: &Window, area: Rect) {
+    let Rect { x, y, w, h } = area;
+    window.fill(area, look::INK);
+    window.fill(Rect { x: x + 2, y: y + 2, w: w - 4, h: h - 4 }, look::CASE_LIGHT);
+    window.fill(Rect { x: x + 4, y: y + 4, w: w - 6, h: h - 6 }, look::CASE_DARK);
+    window.fill(Rect { x: x + 4, y: y + 4, w: w - 8, h: h - 8 }, look::CASE);
+}
+
+/// A golden edge around a window, or a part of one.
+pub fn glow(window: &Window, area: Rect) {
+    let (Rect { x, y, w, h }, edge) = (area, look::GLOW);
+    for side in [Rect { h: edge, ..area }, Rect { y: y + h - edge, h: edge, ..area }, Rect { w: edge, ..area }, Rect { x: x + w - edge, w: edge, ..area }] {
+        window.fill(side, look::GOLD);
+    }
+}
+
+/// What is being typed. If it is too long, its end shows, as that is where the typing goes on.
+pub fn draw_typed(window: &Window, texts: &mut Texts, typed: &Typed, mark: bool, line: look::Line, width: i32) {
+    let font = Style::Row.font();
+    let shown = texts.fit_end(font, &typed.with_mark(mark), width);
+    if typed.selected {
+        let w = texts.picture(window, font, look::CREAM, &shown).map_or(0, |picture| picture.w);
+        window.fill(Rect { x: line.x - look::TYPED_AROUND, y: line.y + look::TYPED_IN, w: w + 2 * look::TYPED_AROUND, h: line.h - 2 * look::TYPED_IN }, look::SELECTED);
+    }
+    texts.draw(window, font, look::CREAM, Side::Left, line, &shown);
+}
+
+/// A sunken panel: a dark edge around it, and a shadow inside its top and left.
+pub fn panel(window: &Window, area: Rect, color: Color, shade: Color) {
+    window.fill(around(area), look::INK);
+    window.fill(area, shade);
+    window.fill(Rect { x: area.x + 4, y: area.y + 4, w: area.w - 4, h: area.h - 4 }, color);
+}
+
+/// Something to slide in.
+fn groove(window: &Window, area: Rect) {
+    window.fill(Rect { h: area.h + 2 * RING, ..around(area) }, look::CASE_LIGHT);
+    window.fill(Rect { h: area.h + RING, ..around(area) }, look::INK);
+    window.fill(area, look::GROOVE);
+}
+
+fn bars(window: &Window, bars: &[i32]) {
+    let (every, tall) = (look::BLOCK_EVERY, look::BLOCK_HEIGHT);
+    let width = (look::BARS as i32 - 1) * look::BAR_EVERY + look::BLOCK_WIDTH;
+    for block in 0..look::BLOCKS {
+        let y = look::BARS_BOTTOM - block * every - tall;
+        window.fill(Rect { x: look::BARS_LEFT, y, w: width, h: tall }, look::SCREEN_STRIPE);
+        for bar in 0..look::BARS {
+            if bars[bar] > block {
+                let x = look::BARS_LEFT + bar as i32 * look::BAR_EVERY;
+                window.fill(Rect { x, y, w: look::BLOCK_WIDTH, h: tall }, look::SCREEN_INK);
+            }
+        }
+    }
+}
+
+/// A smooth line through these points. Each column of pixels gets its part of the line: full pixels, and
+/// at both ends one that is only as dark as the line covers it.
+fn wave(window: &Window, points: &[i32]) {
+    let area = look::PICTURE;
+    let thick = look::WAVE_LINE;
+    // The middle of the line, at this many pixels from the left.
+    let height = |x: i32| {
+        let (point, past) = ((x / look::WAVE_EVERY) as usize, x % look::WAVE_EVERY);
+        let from = points[point] as f64;
+        let to = if past == 0 { from } else { points[point + 1] as f64 };
+        let steps = from + (to - from) * past as f64 / look::WAVE_EVERY as f64;
+        thick / 2.0 + steps / (look::WAVE_STEPS - 1) as f64 * (area.h as f64 - thick)
+    };
+    for x in 0..area.w {
+        let (one, other) = (height(x), height(x + 1));
+        let (upper, lower) = if one < other { (one, other) } else { (other, one) };
+        let (top, bottom) = (upper - thick / 2.0, lower + thick / 2.0);
+        let (first, last) = (top.ceil() as i32, bottom.floor() as i32);
+        let at = |y: i32, h: i32| Rect { x: area.x + x, y: area.y + y, w: 1, h };
+        window.fill(at(first, last - first), look::SCREEN_INK);
+        window.fill(at(first - 1, 1), look::blend(look::SCREEN, look::SCREEN_INK, first as f64 - top));
+        window.fill(at(last, 1), look::blend(look::SCREEN, look::SCREEN_INK, bottom - last as f64));
+    }
+}

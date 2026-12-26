@@ -1,0 +1,70 @@
+//! From a song's own sound to what the speakers get: always stereo, with the volume and the balance.
+
+pub const LOUDEST: u32 = 100;
+/// All the way to one side.
+pub const ONE_SIDE: i32 = 100;
+/// A left and a right sample.
+pub const FRAME_BYTES: usize = 4;
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Mix {
+    /// From 0 to LOUDEST.
+    pub volume: u32,
+    /// From -ONE_SIDE, only left, to ONE_SIDE, only right.
+    pub balance: i32,
+    /// Whether all songs are played about equally loud.
+    pub even: bool,
+}
+
+impl Mix {
+    pub fn new() -> Mix {
+        Mix { volume: LOUDEST, balance: 0, even: true }
+    }
+
+    /// What the left and right samples are multiplied by. `gain` is what makes this song as loud as others.
+    fn factors(&self, gain: f64) -> [f64; 2] {
+        let volume = curve(self.volume as f64 / LOUDEST as f64) * if self.even { gain } else { 1.0 };
+        // Like Winamp, this turns the far side down and leaves the near side alone.
+        let far = volume * curve(1.0 - self.balance.abs() as f64 / ONE_SIDE as f64);
+        if self.balance > 0 { [far, volume] } else { [volume, far] }
+    }
+
+    /// How loud the left and the right side are, from 0 to 1, but for what makes this song as loud as others.
+    pub fn sides(&self) -> [f64; 2] {
+        Mix { even: false, ..*self }.factors(1.0)
+    }
+
+    /// The same without volume and balance, for speakers that see to these themselves.
+    pub fn full(&self) -> Mix {
+        Mix { volume: LOUDEST, balance: 0, ..*self }
+    }
+
+    /// Puts this sound, in whole frames, into `out` for the speakers. One channel goes to both sides.
+    pub fn apply(&self, gain: f64, sound: &[u8], channels: usize, out: &mut Vec<u8>)
+        ensures { length out.new ≡ 4 * (length sound.now / (channels * 2)) }
+    {
+        let factors = self.factors(gain);
+        out.clear();
+        let size = channels * 2;
+        let frames = sound.len() / size;
+        for frame in 0..frames {
+            let at = frame * size;
+            for side in 0..2 {
+                let from = if channels == 1 { at } else { at + side * 2 };
+                let sample = i16::from_le_bytes([sound[from], sound[from + 1]]) as f64 * factors[side];
+                out.extend_from_slice(&whole(sample).to_le_bytes());
+            }
+        }
+    }
+}
+
+/// Ears hear loudness on a curve, so half the volume is a quarter of the signal.
+fn curve(part: f64) -> f64 {
+    part * part
+}
+
+/// The nearest sample. What is too loud for one is cut off.
+fn whole(sample: f64) -> i16 {
+    let sample = sample.round();
+    if sample >= 32767.0 { 32767 } else if sample <= -32768.0 { -32768 } else { sample as i16 }
+}

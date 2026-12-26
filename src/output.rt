@@ -1,0 +1,303 @@
+//! Where the sound goes: to SDL, or to Rattleamp.exe, which plays it in Windows. The player can't tell which, but for
+//! how far ahead it should be.
+//!
+//! "windows/wire.h" describes what goes back and forth. Counting it is in ledger.rt, and its bytes are in wire.rt.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use crate::ledger::Ledger;
+use crate::mix::{FRAME_BYTES, Mix};
+use crate::patience::Patience;
+use crate::problem::Problem;
+use crate::process::Wires;
+use crate::sdl;
+use crate::wire;
+
+/// How much sound to keep queued, in milliseconds. More is safer against gaps when the computer is busy. With SDL, less
+/// reacts to volume sooner. Windows has the volume apart, and what is in the pipes counts too. Pausing and seeking don't
+/// wait for either.
+const AHEAD: usize = 200;
+const AHEAD_IN_WINDOWS: usize = 500;
+/// About how long sound takes from the queue to the ears, in milliseconds, which neither can tell.
+const LATE: usize = 50;
+const LATE_IN_WINDOWS: usize = 20;
+/// If Windows doesn't play any of the sound that is there for this long, something is wrong. If it is only the speakers,
+/// Windows says so sooner.
+const PATIENCE: Duration = Duration::from_secs(10);
+/// More than ever waits to be written while Windows still reads.
+const MOST_UNWRITTEN: usize = 1048576;
+
+// What can be wrong in Windows, from "windows/wire.h".
+const FINE: u32 = 0;
+const NO_DEVICE: u32 = 1;
+
+/// The way to Rattleamp.exe. Nothing here ever waits.
+pub struct Link {
+    wires: Wires,
+    ledger: Ledger,
+    /// The sound's rate since the last jump.
+    rate: u32,
+    /// What hasn't been written yet.
+    unwritten: Vec<u8>,
+    /// The first bytes of the next report.
+    report: [u8; wire::REPORT_SIZE],
+    arrived: usize,
+    /// From the last report.
+    gaps: u32,
+    trouble: u32,
+    /// Windows' own number for the trouble.
+    detail: u32,
+    paused: bool,
+    volume: Option<(u16, u16)>,
+    /// With Windows, which should play something or have nothing to play.
+    patience: Patience,
+    /// Once this is there, it stays.
+    broken: Option<&'static str>,
+}
+
+impl Link {
+    /// None if this program wasn't started by Rattleamp.exe.
+    pub fn new() -> Option<Link> {
+        Some(Link {
+            wires: Wires::new()?,
+            ledger: Ledger::new(),
+            rate: 0,
+            unwritten: wire::GREETING.to_vec(),
+            report: [0; wire::REPORT_SIZE],
+            arrived: 0,
+            gaps: 0,
+            trouble: FINE,
+            detail: 0,
+            paused: false,
+            volume: None,
+            patience: Patience::new(),
+            broken: None,
+        })
+    }
+
+    /// Takes in the reports. Call this in each turn, before anything asks how the sound is doing.
+    pub fn hear(&mut self) {
+        self.patience.look();
+        if self.broken.is_none() {
+            self.broken = self.read_reports();
+        }
+        if self.ledger.waiting() == 0 || self.paused {
+            self.patience.renew();
+        }
+    }
+
+    /// Gives Windows what it has room for. Call this in each turn, also while nothing plays.
+    pub fn send(&mut self) {
+        if self.broken.is_none() {
+            self.broken = self.write();
+        }
+    }
+
+    /// Both of these say what is wrong, if anything is.
+    fn read_reports(&mut self) -> Option<&'static str> {
+        loop {
+            match self.wires.take(&mut self.report[self.arrived..]) {
+                None => return Some("Windows' part of Rattleamp has ended. Close this and start it again."),
+                Some(0) => return None,
+                Some(count) => self.arrived += count,
+            }
+            if self.arrived < wire::REPORT_SIZE {
+                continue;
+            }
+            self.arrived = 0;
+            let report = match wire::report(&self.report) {
+                Some(report) => report,
+                None => return Some("Can't understand Windows' part of Rattleamp"),
+            };
+            let before = self.ledger.waiting();
+            if self.ledger.told(report.jump, report.heard).is_none() {
+                return Some("Windows' part of Rattleamp has lost count");
+            }
+            if self.ledger.waiting() != before {
+                self.patience.renew();
+            }
+            self.gaps = report.gaps;
+            self.detail = report.detail;
+            self.trouble = report.trouble;
+        }
+    }
+
+    fn write(&mut self) -> Option<&'static str> {
+        match self.wires.give(&self.unwritten) {
+            None => return Some("Windows' part of Rattleamp has ended. Close this and start it again."),
+            Some(count) => {
+                self.unwritten.drain(..count);
+            }
+        }
+        if self.unwritten.len() > MOST_UNWRITTEN { Some("Windows' part of Rattleamp has stopped") } else { None }
+    }
+
+    /// How it goes, in a line.
+    pub fn words(&self) -> String {
+        let gaps = match self.gaps {
+            0 => String::from("no gaps"),
+            1 => String::from("1 gap"),
+            count => format!("{} gaps", count),
+        };
+        format!("Sound: through Windows, {} so far", gaps)
+    }
+
+    /// Windows forgets all sound from before, and the counting starts again.
+    fn jump(&mut self) {
+        let jump = self.ledger.jump();
+        wire::start(&mut self.unwritten, jump, self.rate);
+        self.patience.renew();
+    }
+
+    fn pause(&mut self, paused: bool) {
+        if paused != self.paused {
+            self.paused = paused;
+            self.patience.renew();
+            wire::pause(&mut self.unwritten, paused);
+        }
+    }
+
+    fn set_mix(&mut self, mix: &Mix) {
+        let [left, right] = mix.sides();
+        let level = |side: f64| (side * wire::FULL_VOLUME as f64 + 0.5) as u16;
+        let volume = Some((level(left), level(right)));
+        if volume != self.volume {
+            self.volume = volume;
+            wire::volume(&mut self.unwritten, level(left), level(right));
+        }
+    }
+
+    /// Only whole frames. All of it counts as sent, or none.
+    fn queue(&mut self, sound: &[u8]) -> Result<(), Problem>
+        requires { length sound.now % 4 ≡ 0 }
+        ensures { result ≡ Ok tt → self.new.ledger.sent ≡ self.old.ledger.sent + length sound.now / 4 }
+    {
+        let frames = (sound.len() / FRAME_BYTES) as u64;
+        let ahead = self.rate as u64 * AHEAD_IN_WINDOWS as u64 / 1000;
+        if !self.ledger.send(frames, ahead) {
+            return Err(Problem::computer("Too much sound at once"));
+        }
+        wire::sounds(&mut self.unwritten, sound);
+        Ok(())
+    }
+
+    fn check(&self) -> Result<(), Problem> {
+        match (self.broken, self.trouble) {
+            (Some(what), _) => Err(Problem::computer(what)),
+            (None, NO_DEVICE) => Err(Problem::computer("Windows has no speakers or headphones")),
+            (None, trouble) if trouble != FINE => Err(Problem::Computer(format!("Windows can't use the speakers (error {:x})", self.detail))),
+            _ if self.patience.is_over(PATIENCE) => Err(Problem::computer("Windows has stopped playing the sound")),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Sound in Windows. Dropping this ends what still plays.
+pub struct Remote { link: Rc<RefCell<Link>>, gaps_before: u32 }
+
+impl Drop for Remote {
+    fn drop(&mut self) {
+        self.link.borrow_mut().jump();
+    }
+}
+
+/// The speakers, left and right.
+pub enum Speaker { Sdl(sdl::Speaker), Windows(Remote) }
+
+impl Speaker {
+    pub fn open(rate: u32, link: &Option<Rc<RefCell<Link>>>) -> Result<Speaker, Problem> {
+        let link = match link {
+            Some(link) => link.clone(),
+            None => return sdl::Speaker::open(rate).map(Speaker::Sdl).map_err(Problem::Computer),
+        };
+        let gaps_before = {
+            let mut link = link.borrow_mut();
+            link.rate = rate;
+            link.jump();
+            link.gaps
+        };
+        Ok(Speaker::Windows(Remote { link, gaps_before }))
+    }
+
+    /// What is wrong, if anything is.
+    pub fn check(&self) -> Result<(), Problem> {
+        match self {
+            Speaker::Sdl(_) => Ok(()),
+            Speaker::Windows(remote) => remote.link.borrow().check(),
+        }
+    }
+
+    pub fn pause(&self, pause: bool) {
+        match self {
+            Speaker::Sdl(speaker) => speaker.pause(pause),
+            Speaker::Windows(remote) => remote.link.borrow_mut().pause(pause),
+        }
+    }
+
+    /// Forgets what is queued.
+    pub fn clear(&self) {
+        match self {
+            Speaker::Sdl(speaker) => speaker.clear(),
+            Speaker::Windows(remote) => remote.link.borrow_mut().jump(),
+        }
+    }
+
+    /// How many frames are queued and haven't been played yet.
+    pub fn waiting(&self) -> u64 {
+        match self {
+            Speaker::Sdl(speaker) => (speaker.queued_bytes() / FRAME_BYTES) as u64,
+            Speaker::Windows(remote) => remote.link.borrow().ledger.waiting(),
+        }
+    }
+
+    /// Whole frames, and no more than `ahead` allows.
+    pub fn queue(&self, sound: &[u8]) -> Result<(), Problem>
+        requires { length sound.now % 4 ≡ 0 }
+    {
+        match self {
+            Speaker::Sdl(speaker) => speaker.queue(sound).map_err(Problem::Computer),
+            Speaker::Windows(remote) => remote.link.borrow_mut().queue(sound),
+        }
+    }
+
+    /// Windows changes the volume at once. With SDL it is in the sound.
+    pub fn set_mix(&self, mix: &Mix) {
+        if let Speaker::Windows(remote) = self {
+            remote.link.borrow_mut().set_mix(mix);
+        }
+    }
+
+    /// What is left of this to put in the sound itself.
+    pub fn mix(&self, mix: &Mix) -> Mix {
+        match self {
+            Speaker::Sdl(_) => *mix,
+            Speaker::Windows(_) => mix.full(),
+        }
+    }
+
+    /// How many milliseconds of sound to keep queued.
+    pub fn ahead(&self) -> usize {
+        match self {
+            Speaker::Sdl(_) => AHEAD,
+            Speaker::Windows(_) => AHEAD_IN_WINDOWS,
+        }
+    }
+
+    /// How many milliseconds later than it leaves the queue the sound is heard.
+    pub fn late(&self) -> usize {
+        match self {
+            Speaker::Sdl(_) => LATE,
+            Speaker::Windows(_) => LATE_IN_WINDOWS,
+        }
+    }
+
+    /// How many times the sound stopped short since this was opened, if that is known here.
+    pub fn gaps(&self) -> Option<usize> {
+        match self {
+            Speaker::Sdl(_) => None,
+            Speaker::Windows(remote) => Some(remote.link.borrow().gaps.saturating_sub(remote.gaps_before) as usize),
+        }
+    }
+}

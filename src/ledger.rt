@@ -1,0 +1,75 @@
+//! The count of sound that has gone to Windows since the last jump, and of what Windows says was heard
+//! of it. Both are in frames. No input or output happens here, so that all of it can be proved.
+
+pub struct Ledger {
+    jump: u32,
+    sent: u64,
+    heard: u64,
+    ghost never_more_than_sent: { heard ≤ sent },
+}
+
+impl Ledger {
+    #[never_panics]
+    pub fn new() -> Ledger {
+        Ledger { jump: 0, sent: 0, heard: 0 }
+    }
+
+    /// Starts a new jump, of which nothing is sent or heard yet. Returns its number.
+    #[never_panics]
+    pub fn jump(&mut self) -> u32
+        ensures { (self.new.sent ≡ 0) × (self.new.heard ≡ 0) × (result ≡ self.new.jump) }
+    {
+        self.jump = self.jump.wrapping_add(1);
+        self.sent = 0;
+        self.heard = 0;
+        self.jump
+    }
+
+    /// Frames that were sent and not heard yet. They are in a pipe, in Windows' buffer or in the sound device.
+    #[never_panics]
+    pub fn waiting(&self) -> u64
+        ensures { result + self.now.heard ≡ self.now.sent }
+    {
+        self.sent - self.heard
+    }
+
+    /// Counts these frames as sent, if then no more than `ahead` wait. Otherwise it changes nothing, and is false.
+    #[never_panics]
+    pub fn send(&mut self, frames: u64, ahead: u64) -> bool
+        ensures counted { result ≡ true → (self.new.sent ≡ self.old.sent + frames) × (self.new.sent ≤ self.new.heard + ahead) }
+        ensures or_unchanged { (result ≡ true) ⊎ (self.new.sent ≡ self.old.sent) }
+        ensures the_rest_stays { (self.new.heard ≡ self.old.heard) × (self.new.jump ≡ self.old.jump) }
+    {
+        let waiting = self.sent - self.heard;
+        if waiting > ahead || frames > ahead - waiting {
+            return false;
+        }
+        match self.sent.checked_add(frames) {
+            Some(sent) => {
+                self.sent = sent;
+                true
+            }
+            // After 12 million years of sound without a jump.
+            None => false,
+        }
+    }
+
+    /// Takes in what a report says: which jump it is about, and how many frames of it were heard.
+    /// Some(true): it was about this jump, and is counted. Some(false): it was about sound from before the
+    /// last jump. None: it says that more was heard than was sent, or less than before. Only the first changes anything.
+    #[never_panics]
+    pub fn told(&mut self, jump: u32, heard: u64) -> Option<bool>
+        ensures sent_stays { (self.new.sent ≡ self.old.sent) × (self.new.jump ≡ self.old.jump) }
+        ensures counted { result ≡ Some true → (self.new.heard ≡ heard) × (self.old.heard ≤ heard) × (jump ≡ self.old.jump) }
+        ensures or_unchanged { (result ≡ Some true) ⊎ (self.new.heard ≡ self.old.heard) }
+    {
+        if jump != self.jump {
+            Some(false)
+        } else if heard > self.sent || heard < self.heard {
+            None
+        } else {
+            self.heard = heard;
+            Some(true)
+        }
+    }
+}

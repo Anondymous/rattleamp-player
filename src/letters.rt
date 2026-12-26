@@ -1,0 +1,62 @@
+//! Writing with a skin's own letters. A skin has small pictures of the capital letters, the digits and
+//! some signs, 31 in a row, always in the same order.
+
+/// Where a letter is: its row and its place in that row.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Letter { pub row: i32, pub place: i32 }
+
+pub const SPACE: Letter = Letter { row: 0, place: 30 };
+const FIRST_ROW: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ\"@";
+const SECOND_ROW: &str = "0123456789….:()-'!_+\\/[]^&%,=$#";
+const THIRD_ROW: &str = "ÅÖÄ?*";
+/// Letters that look enough like one that every skin has.
+const ALIKE: [(&str, char); 21] = [
+    ("ÀÁÂÃĀĂĄÆ", 'A'), ("ÇĆĈĊČ", 'C'), ("ĎĐÐ", 'D'), ("ÈÉÊËĒĔĖĘĚ", 'E'), ("ĜĞĠĢ", 'G'), ("ĤĦ", 'H'), ("ÌÍÎÏĨĪĬĮİ", 'I'),
+    ("Ĵ", 'J'), ("Ķ", 'K'), ("ĹĻĽĿŁ", 'L'), ("ÑŃŅŇ", 'N'), ("ÒÓÔÕØŌŎŐŒ", 'O'), ("ŔŖŘ", 'R'), ("ŚŜŞŠȘ", 'S'), ("ŢŤŦȚ", 'T'),
+    ("ÙÚÛÜŨŪŬŮŰŲ", 'U'), ("ÝŶŸ", 'Y'), ("ŹŻŽ", 'Z'), ("‘’‚`´", '\''), ("“”„«»", '"'), ("–—·•|~", '-'),
+];
+
+fn find(letter: char) -> Option<Letter> {
+    let letter = match letter {
+        ' ' | '\u{A0}' => return Some(SPACE),
+        '{' | '<' => '[',
+        '}' | '>' => ']',
+        ';' => ':',
+        _ => letter,
+    };
+    let mut row = 0;
+    for letters in [FIRST_ROW, SECOND_ROW, THIRD_ROW] {
+        let mut place = 0;
+        for one in letters.chars() {
+            if one == letter {
+                return Some(Letter { row, place });
+            }
+            place += 1;
+        }
+        row += 1;
+    }
+    for (letters, plain) in ALIKE {
+        if letters.contains(letter) {
+            return find(plain);
+        }
+    }
+    None
+}
+
+/// None if a skin has no picture for one of the letters, as with Japanese.
+pub fn spell(text: &str) -> Option<Vec<Letter>> {
+    let mut spelled = Vec::new();
+    for letter in text.to_uppercase().chars() {
+        spelled.push(find(letter)?);
+    }
+    Some(spelled)
+}
+
+/// As above, with a space for what can't be written.
+pub fn spell_most(text: &str) -> Vec<Letter> {
+    let mut spelled = Vec::new();
+    for letter in text.to_uppercase().chars() {
+        spelled.push(find(letter).unwrap_or(SPACE));
+    }
+    spelled
+}

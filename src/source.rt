@@ -1,0 +1,221 @@
+//! The sound of one song, as it comes from the decoder: where it starts, where it ends, and where in it
+//! we are. MP3s have a little silence before and after the real sound, which is left out if the song
+//! says how much that is.
+
+use std::fs::File;
+use std::io::{Seek, SeekFrom};
+use std::ops::Range;
+use std::path::RefPath;
+
+use crate::decoder::{Decoder, Format, Index, Output};
+use crate::folder::open_song;
+use crate::loudness::Level;
+use crate::problem::Problem;
+
+const BUFFER_BYTES: usize = 32 * 1024;
+
+pub struct Source {
+    file: File,
+    index: Index,
+    pub level: Level,
+    /// None once the decoder has given everything, or was ended.
+    decoder: Option<Decoder>,
+    /// The first sound tells it, also after a jump.
+    format: Option<Format>,
+    /// All of these count sound frames in the file, also the silence before the song.
+    start: u64,
+    given: u64,
+    /// How many more to throw away. A decoder can only start a little before the wanted place.
+    skip: u64,
+    /// The first `held` bytes have been read but not given, as they are only part of a frame.
+    buffer: Vec<u8>,
+    held: usize,
+}
+
+pub enum Pulled {
+    /// Whole frames, at this place in the buffer. There may be none, if all were thrown away.
+    Sound(Range<usize>),
+    /// The format is known now.
+    Format(Format),
+    /// Nothing is ready yet.
+    Nothing,
+    /// That was all.
+    End,
+}
+
+impl Source {
+    /// Opens a song and starts its decoder, which then waits until it is asked for sound.
+    pub fn open(path: RefPath<'_>) -> Result<Source, Problem> {
+        let file = open_song(path)?;
+        let index = Index::start(&open_song(path)?)?;
+        let decoder = Decoder::start(&file)?;
+        Ok(Source {
+            file, index, level: Level::start(path), decoder: Some(decoder), format: None, start: 0, given: 0, skip: 0, buffer: vec![0; BUFFER_BYTES], held: 0,
+        })
+    }
+
+    pub fn format(&self) -> Option<Format> {
+        self.format
+    }
+
+    /// Call this often. It never waits.
+    pub fn pump(&mut self) {
+        self.index.pump();
+        self.level.pump();
+    }
+
+    pub fn stop_index(&mut self) {
+        self.index.stop();
+    }
+
+    pub fn kilobits(&self) -> Option<u32> {
+        self.index.kilobits()
+    }
+
+    /// Whether the decoder has nothing more to give.
+    pub fn ended(&self) -> bool {
+        self.decoder.is_none()
+    }
+
+    /// How many frames it has given since it was started or moved.
+    pub fn given(&self) -> u64 {
+        self.given
+    }
+
+    /// How long the song is, once that is known. Only then can it be moved around in.
+    pub fn length(&self) -> Option<f64> {
+        match self.format {
+            // Two processes read the song, and a hostile one could tell them different things.
+            Some(format) if format.rate == self.index.rate() => self.index.seconds(),
+            _ => None,
+        }
+    }
+
+    /// The moment in the song that is heard when this many of the given frames haven't been played yet.
+    pub fn seconds(&self, waiting: u64) -> f64 {
+        match self.format {
+            Some(format) => {
+                let at = self.start + self.given.saturating_sub(waiting);
+                at.saturating_sub(self.index.first()) as f64 / format.rate as f64
+            }
+            None => 0.0,
+        }
+    }
+
+    /// Ends the decoder.
+    pub fn silence(&mut self) {
+        self.decoder = None;
+        self.given = 0;
+        self.skip = 0;
+        self.held = 0;
+    }
+
+    pub fn go_to_beginning(&mut self) {
+        self.start = 0;
+    }
+
+    pub fn restart(&mut self) -> Result<(), Problem> {
+        self.restart_at(0, 0)
+    }
+
+    /// Moves to this moment, if the song's length is known. Returns whether it did.
+    pub fn jump(&mut self, seconds: f64) -> Result<bool, Problem> {
+        let rate = match self.format {
+            Some(format) => format.rate as f64,
+            None => return Ok(false),
+        };
+        let frame = self.index.first() + (seconds * rate) as u64;
+        match self.index.find(frame) {
+            Some((noted, position)) => {
+                self.restart_at(frame, position)?;
+                self.skip = frame.saturating_sub(noted);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    fn restart_at(&mut self, frame: u64, position: u64) -> Result<(), Problem> {
+        // This ends the old decoder first. It shares the file's position with this program.
+        self.silence();
+        self.file.seek(SeekFrom::Start(position)).map_err(|_| Problem::song("Can't read this file"))?;
+        self.decoder = Some(Decoder::start(&self.file)?);
+        self.start = frame;
+        Ok(())
+    }
+
+    /// Takes at most this many bytes of sound from the decoder, and never waits.
+    pub fn pull(&mut self, most: usize) -> Result<Pulled, Problem> {
+        let decoder = match &mut self.decoder {
+            Some(decoder) => decoder,
+            None => return Ok(Pulled::End),
+        };
+        let room = self.buffer.len() - self.held;
+        let end = self.held + if most < room { most } else { room };
+        match decoder.read(&mut self.buffer[self.held..end]) {
+            Output::Nothing => Ok(Pulled::Nothing),
+            Output::Failed(problem) => Err(problem),
+            Output::Finished => {
+                self.decoder = None;
+                Ok(Pulled::End)
+            }
+            Output::Format(format, silence) => {
+                if self.format.is_some_and(|before| before != format) {
+                    return Err(Problem::song("This file changes its format in the middle"));
+                }
+                if self.start == 0 {
+                    // At the beginning of the file. What comes before the song isn't heard.
+                    self.start = silence;
+                    self.skip = silence;
+                }
+                self.format = Some(format);
+                Ok(Pulled::Format(format))
+            }
+            Output::Sound(count) => {
+                let sound = self.whole_frames(self.held + count);
+                // A hostile decoder could go on forever after the song's end, and nothing of it would be heard.
+                if self.index.end().is_some_and(|end| self.start + self.given >= end) {
+                    self.decoder = None;
+                }
+                Ok(Pulled::Sound(sound))
+            }
+        }
+    }
+
+    /// The whole frames among the buffer's first `filled` bytes, without what isn't to be heard. The
+    /// rest of the bytes are held on to by `done_with`.
+    fn whole_frames(&mut self, filled: usize) -> Range<usize>
+        ensures inside { (result.start ≤ result.end) × (result.end ≤ filled) }
+        ensures whole { (result.start % specs.frame_bytes self.old.format ≡ 0) × (result.end % specs.frame_bytes self.old.format ≡ 0) }
+        ensures held { self.new.held ≡ filled }
+    {
+        self.held = filled;
+        let size = match self.format {
+            Some(format) => format.bytes_per_frame(),
+            None => 1,
+        };
+        let frames = (filled / size) as u64;
+        let skipped = if self.skip < frames { self.skip } else { frames };
+        self.skip -= skipped;
+        let mut heard = frames - skipped;
+        if let Some(end) = self.index.end() {
+            // What comes after the song isn't heard either.
+            let left = end.saturating_sub(self.start + self.given);
+            heard = if left < heard { left } else { heard };
+        }
+        self.given += heard;
+        skipped as usize * size..(skipped + heard) as usize * size
+    }
+
+    pub fn sound(&self) -> &[u8] {
+        &self.buffer
+    }
+
+    /// Call this once the sound that was pulled has been used.
+    pub fn done_with(&mut self) {
+        let size = self.format.map_or(1, |format| format.bytes_per_frame());
+        let whole = self.held - self.held % size;
+        self.buffer.copy_within(whole..self.held, 0);
+        self.held -= whole;
+    }
+}

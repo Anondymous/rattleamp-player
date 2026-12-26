@@ -1,0 +1,187 @@
+//! The picture of the sound that is being heard: moving bars for how strong each pitch is, or a wave.
+
+use std::time::{Duration, Instant};
+
+use crate::layout::Layout;
+use crate::playlist::Playlist;
+use crate::wave;
+
+/// Higher tells low notes apart better, but follows the music less quickly. A power of 2.
+const SAMPLES: usize = 2048;
+const EVERY: Duration = Duration::from_millis(40);
+/// The pitches of the first and last bar, in hertz.
+const LOWEST: f64 = 50.0;
+const HIGHEST: f64 = 16000.0;
+/// How much weaker than the loudest possible tone, in decibels, still shows.
+const RANGE: f64 = 60.0;
+/// Music is weaker the higher it is. This much is added per octave above 1000 hertz.
+const TILT: f64 = 3.0;
+const TWO_PI: f64 = 6.283185307179586;
+
+/// How many steps a peak waits before it falls, for each block.
+const PEAK_WAIT: i32 = 3;
+
+/// What the picture is. A click on it goes to the next.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Shape { Bars, Wave, Off }
+
+impl Shape {
+    pub fn next(self) -> Shape {
+        match self {
+            Shape::Bars => Shape::Wave,
+            Shape::Wave => Shape::Off,
+            Shape::Off => Shape::Bars,
+        }
+    }
+}
+
+pub struct Spectrum {
+    /// Each bar's height in blocks.
+    pub heights: Vec<i32>,
+    /// The highest that each bar was lately, which falls more slowly.
+    pub peaks: Vec<i32>,
+    waited: Vec<i32>,
+    /// Each point's distance from the top, in steps.
+    pub wave: Vec<i32>,
+    wave_steps: i32,
+    blocks: i32,
+    updated: Instant,
+    /// One turn of a circle in SAMPLES steps. The transform needs the first half of it.
+    cos: Vec<f64>,
+    sin: Vec<f64>,
+}
+
+impl Spectrum {
+    /// With as many bars, blocks and points as this look has.
+    pub fn new(layout: &Layout) -> Spectrum {
+        let (mut cos, mut sin) = (Vec::new(), Vec::new());
+        for i in 0..SAMPLES {
+            let angle = TWO_PI * i as f64 / SAMPLES as f64;
+            cos.push(angle.cos_almost_nearest());
+            sin.push(angle.sin_almost_nearest());
+        }
+        Spectrum {
+            heights: vec![0; layout.bars],
+            peaks: vec![0; layout.bars],
+            waited: vec![0; layout.bars],
+            wave: vec![wave::middle(layout.wave_steps); layout.wave],
+            wave_steps: layout.wave_steps,
+            blocks: layout.blocks,
+            updated: Instant::now(),
+            cos,
+            sin,
+        }
+    }
+
+    /// Call this often. It works out the picture again when it is time to.
+    pub fn pump(&mut self, playlist: &Playlist, shape: Shape) {
+        if self.heights.is_empty() || self.updated.elapsed() < EVERY {
+            return;
+        }
+        self.updated = Instant::now();
+        let mut sound = vec![0.0; SAMPLES];
+        let heard = playlist.heard(&mut sound);
+        self.wave = match heard {
+            Some(rate) if shape == Shape::Wave => wave::points(&sound, rate, self.wave.len(), self.wave_steps),
+            _ => vec![wave::middle(self.wave_steps); self.wave.len()],
+        };
+        let new = match heard {
+            Some(rate) if shape == Shape::Bars => self.measure(sound, rate as f64),
+            _ => vec![0; self.heights.len()],
+        };
+        for i in 0..new.len() {
+            // Bars jump up, but fall one block at a time.
+            let fallen = self.heights[i] - 1;
+            self.heights[i] = if new[i] > fallen { new[i] } else { fallen };
+            self.waited[i] += 1;
+            if self.heights[i] >= self.peaks[i] {
+                self.peaks[i] = self.heights[i];
+                self.waited[i] = 0;
+            } else if self.waited[i] >= PEAK_WAIT {
+                self.peaks[i] -= 1;
+                self.waited[i] = 0;
+            }
+        }
+    }
+
+    fn measure(&self, sound: Vec<f64>, rate: f64) -> Vec<i32> {
+        let mut re = sound;
+        let mut im = vec![0.0; SAMPLES];
+        for i in 0..SAMPLES {
+            // Fades both ends out, as cutting sound off sharply adds pitches that aren't in it.
+            re[i] *= 0.5 - 0.5 * self.cos[i];
+        }
+        self.transform(&mut re, &mut im);
+        let mut heights = Vec::new();
+        let count = self.heights.len();
+        for bar in 0..count {
+            let (from, to) = (pitch(bar, count), pitch(bar + 1, count));
+            let first = (from * SAMPLES as f64 / rate) as usize;
+            let last = (to * SAMPLES as f64 / rate) as usize;
+            let mut strongest = 0.0;
+            for i in first..if last > first { last } else { first + 1 } {
+                // The second half only mirrors the first.
+                if i < SAMPLES / 2 {
+                    let power = re[i] * re[i] + im[i] * im[i];
+                    if power > strongest {
+                        strongest = power;
+                    }
+                }
+            }
+            heights.push(height(strongest, from, self.blocks));
+        }
+        heights
+    }
+
+    /// The fast Fourier transform, in place: turns samples into how strong each pitch is.
+    fn transform(&self, re: &mut [f64], im: &mut [f64]) {
+        // First, each sample goes to the place whose number has the same bits in the opposite order.
+        let mut j = 0;
+        for i in 1..SAMPLES {
+            let mut bit = SAMPLES / 2;
+            while j & bit != 0 {
+                j ^= bit;
+                bit /= 2;
+            }
+            j ^= bit;
+            if i < j {
+                re.swap(i, j);
+                im.swap(i, j);
+            }
+        }
+        // Then it joins results in pairs, each time twice as long, until there is one.
+        let mut half = 1;
+        while half < SAMPLES {
+            let step = SAMPLES / 2 / half;
+            let mut start = 0;
+            while start < SAMPLES {
+                for k in 0..half {
+                    let (cos, sin) = (self.cos[k * step], self.sin[k * step]);
+                    let (a, b) = (start + k, start + k + half);
+                    let turned_re = re[b] * cos + im[b] * sin;
+                    let turned_im = im[b] * cos - re[b] * sin;
+                    re[b] = re[a] - turned_re;
+                    im[b] = im[a] - turned_im;
+                    re[a] += turned_re;
+                    im[a] += turned_im;
+                }
+                start += half * 2;
+            }
+            half *= 2;
+        }
+    }
+}
+
+/// Where a bar's pitches start. They are evenly spaced to the ear.
+fn pitch(bar: usize, count: usize) -> f64 {
+    LOWEST * (HIGHEST / LOWEST).powf(bar as f64 / count as f64)
+}
+
+/// At least one block, to show that it is playing.
+fn height(power: f64, pitch: f64, most: i32) -> i32 {
+    // The loudest possible tone comes out of the transform this strong.
+    let full = SAMPLES as f64 / 4.0;
+    let level = 10.0 * (power / (full * full) + 1.0e-20).log10_nearest() + TILT * (pitch / 1000.0).log2_nearest();
+    let blocks = ((level / RANGE + 1.0) * most as f64 + 0.5) as i32;
+    if blocks < 1 { 1 } else if blocks > most { most } else { blocks }
+}

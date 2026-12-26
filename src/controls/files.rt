@@ -1,0 +1,77 @@
+//! Songs from folders and playlists, and saving the list as a playlist.
+
+use super::{Controls, Showing};
+use crate::browser::Choice;
+use crate::folder::Found;
+use crate::lists::{self, Saved};
+use crate::playlist::Playlist;
+use crate::scene::count_of;
+
+impl Controls {
+    /// Plays these songs instead of the ones in the list, or adds them to it.
+    pub fn take_songs(&mut self, found: Found, add: bool, playlist: &mut Playlist) {
+        if add {
+            let before = playlist.songs().len();
+            playlist.add(found);
+            self.note = format!("Added {}", count_of(playlist.songs().len() - before));
+        } else {
+            playlist.load(found);
+            playlist.play_current();
+            self.show_list(Showing::Songs, playlist);
+        }
+    }
+
+    /// Opens the folder on this row, or plays or adds what is there.
+    pub fn choose_in_folder(&mut self, row: usize, add: bool, playlist: &mut Playlist) {
+        if self.browser.row(row).is_none() {
+            return;
+        }
+        match self.browser.choose(row, add) {
+            Choice::Look(row) => {
+                self.top = 0;
+                self.chosen_row = row;
+                self.show(row, playlist);
+            }
+            Choice::Play(songs) => self.take_songs(songs, false, playlist),
+            Choice::Add(songs) => self.take_songs(songs, true, playlist),
+        }
+    }
+
+    /// Does the same with the songs of the playlist on this row.
+    pub fn choose_playlist(&mut self, row: usize, add: bool, playlist: &mut Playlist) {
+        let read = match self.lists.files().get(row) {
+            Some(file) => lists::read(file.path.as_path()),
+            None => return,
+        };
+        match read {
+            Err(problem) => self.note = problem,
+            Ok(read) => {
+                let note = read.note();
+                if !read.found.songs.is_empty() {
+                    self.take_songs(read.found, add, playlist);
+                }
+                if !note.is_empty() {
+                    self.note = note;
+                }
+            }
+        }
+    }
+
+    pub fn save_playlist(&mut self, playlist: &Playlist) {
+        let ask = match &mut self.asking {
+            Some(ask) => ask,
+            None => return,
+        };
+        match self.lists.save(ask.answer.text(), playlist.songs(), ask.sure) {
+            Saved::Done(left_out) => {
+                self.asking = None;
+                self.note = if left_out == 0 { String::from("Saved") } else { format!("Saved, without {}", count_of(left_out)) };
+            }
+            Saved::Exists => {
+                ask.sure = true;
+                self.note = String::from("Enter replaces the old one");
+            }
+            Saved::Failed(problem) => self.note = String::from(problem),
+        }
+    }
+}

@@ -1,0 +1,534 @@
+//! Playing one song after another: pausing, moving around, and keeping the speakers fed. If the next
+//! song is lined up in time and has the same format, its sound follows without any gap.
+
+use std::cell::RefCell;
+use std::mem::{replace, take};
+use std::ops::Range;
+use std::path::RefPath;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use crate::decoder::Format;
+use crate::loudness::Gain;
+use crate::mix::Mix;
+use crate::output::{Link, Speaker};
+use crate::patience::Patience;
+use crate::problem::Problem;
+use crate::songs::SongId;
+use crate::source::{Pulled, Source};
+
+/// How many of the latest sound frames are kept, for the spectrum. More than are ever queued.
+const RECENT: usize = 32768;
+/// A decoder that can't fill the queue in this long has failed. It is normally hundreds of times faster.
+const PATIENCE: Duration = Duration::from_secs(5);
+/// Each jump starts a new decoder, so a held arrow key must not cause more jumps than this.
+const BETWEEN_JUMPS: Duration = Duration::from_millis(100);
+/// Closer to a song's end than this, in seconds, there is nowhere to go on to.
+const VERY_END: f64 = 0.1;
+/// This long before a song's end, in seconds, the next one is lined up.
+const LINE_UP: f64 = 5.0;
+/// A song that is over ended in silence if none of its last sounds is louder than this. These are samples.
+const QUIET: i32 = 100;
+const LAST_SOUNDS: u64 = 2048;
+
+#[derive(Clone, PartialEq)]
+pub enum State { Playing, Paused, Stopped, Ended, Failed(Problem) }
+
+impl State {
+    pub fn words(&self) -> &str {
+        match self {
+            State::Playing => "Playing",
+            State::Paused => "Paused",
+            State::Stopped => "Stopped",
+            State::Ended => "Finished",
+            State::Failed(problem) => problem.words(),
+        }
+    }
+}
+
+/// The speakers, opened once the song's format is known, which is kept here. They are always stereo.
+struct Sound { speaker: Speaker, format: Format }
+
+/// The song that is to follow.
+struct Next {
+    song: SongId,
+    /// None if it can't be opened or read. Then it isn't tried again and again.
+    source: Option<Source>,
+}
+
+/// The end of the song before, while the speakers still play it.
+struct Before {
+    /// The song that follows it.
+    then: SongId,
+    /// When its last sound is over, in seconds.
+    end: f64,
+    /// How long it is, once known.
+    length: Option<f64>,
+    kilobits: Option<u32>,
+}
+
+pub struct Player {
+    state: State,
+    mix: Mix,
+    /// How many times the speakers ran dry in the middle of the song.
+    gaps: usize,
+    /// The song whose sound is being queued.
+    now: Source,
+    /// What makes that song as loud as others. None until it is chosen, which happens once for each song.
+    gain: Option<Gain>,
+    next: Option<Next>,
+    /// While this is there, `now` is the next song already, which nobody has heard yet.
+    before: Option<Before>,
+    /// The song that has just begun to be heard after another, until `joined` tells of it.
+    joined: Option<SongId>,
+    sound: Option<Sound>,
+    /// To Rattleamp.exe, if that plays the sound. Otherwise SDL does.
+    link: Option<Rc<RefCell<Link>>>,
+    dry: bool,
+    patience: Patience,
+    /// The second to jump to as soon as enough time has passed since the last jump.
+    wanted: Option<f64>,
+    jumped: Option<Instant>,
+    /// Whether at least a second of it has played, or it was moved around in. A song in which neither
+    /// ever happens counts as one that doesn't play.
+    pub played: bool,
+    /// The latest sound, with its channels mixed into one. Frame n of `queued` is at n % RECENT.
+    recent: Vec<i16>,
+    /// How many frames were queued since the speakers were last cleared, of any song.
+    queued: u64,
+    /// The part that is being queued, as the speakers get it. Kept only to be used again.
+    mixed: Vec<u8>,
+}
+
+impl Player {
+    /// Opens a song and starts playing it.
+    pub fn start(path: RefPath<'_>, mix: Mix, link: Option<Rc<RefCell<Link>>>) -> Result<Player, Problem> {
+        Ok(Player {
+            state: State::Playing,
+            mix,
+            gaps: 0,
+            now: Source::open(path)?,
+            gain: None,
+            next: None,
+            before: None,
+            joined: None,
+            sound: None,
+            link,
+            dry: true,
+            patience: Patience::new(),
+            wanted: None,
+            jumped: None,
+            played: false,
+            recent: vec![0; RECENT],
+            queued: 0,
+            mixed: Vec::new(),
+        })
+    }
+
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    pub fn gaps(&self) -> usize {
+        self.sound.as_ref().and_then(|sound| sound.speaker.gaps()).unwrap_or(self.gaps)
+    }
+
+    /// How many queued frames haven't been played yet.
+    fn waiting(&self) -> u64 {
+        match &self.sound {
+            Some(sound) => sound.speaker.waiting(),
+            None => 0,
+        }
+    }
+
+    /// Where the listener is in the song.
+    pub fn seconds(&self) -> f64 {
+        if let Some(wanted) = self.wanted {
+            return wanted;
+        }
+        let waiting = self.waiting();
+        match (&self.before, &self.sound) {
+            (Some(before), Some(sound)) => {
+                let left = waiting.saturating_sub(self.now.given()) as f64 / sound.format.rate as f64;
+                if left < before.end { before.end - left } else { 0.0 }
+            }
+            _ => self.now.seconds(waiting),
+        }
+    }
+
+    /// Fills `out` with the sound that is being heard now, from -1 to 1, and gives its rate. None if
+    /// it isn't playing.
+    pub fn heard(&self, out: &mut [f64]) -> Option<u32> {
+        let sound = match &self.sound {
+            Some(sound) if self.state == State::Playing => sound,
+            _ => return None,
+        };
+        let rate = sound.format.rate;
+        let ahead = self.waiting() as usize + rate as usize * sound.speaker.late() / 1000 + out.len();
+        for i in 0..out.len() {
+            // How far this one is before the last frame queued.
+            let back = (ahead - i) as u64;
+            out[i] = if back <= self.queued && back <= RECENT as u64 {
+                self.recent[((self.queued - back) % RECENT as u64) as usize] as f64 / 32768.0
+            } else {
+                0.0
+            };
+        }
+        Some(rate)
+    }
+
+    /// How long the song is, once that is known. Only then can it be moved around in.
+    pub fn length(&self) -> Option<f64> {
+        match &self.before {
+            Some(before) => before.length,
+            None => self.now.length(),
+        }
+    }
+
+    /// None until the first sound is there.
+    pub fn format(&self) -> Option<Format> {
+        self.sound.as_ref().map(|sound| sound.format)
+    }
+
+    pub fn kilobits(&self) -> Option<u32> {
+        match &self.before {
+            Some(before) => before.kilobits,
+            None => self.now.kilobits(),
+        }
+    }
+
+    pub fn set_mix(&mut self, mix: Mix) {
+        self.mix = mix;
+        if let Some(sound) = &self.sound {
+            sound.speaker.set_mix(&mix);
+        }
+    }
+
+    /// Whether it is time for the next song to be lined up.
+    pub fn near_end(&self) -> bool {
+        self.state == State::Playing
+            && self.before.is_none()
+            && self.wanted.is_none()
+            && self.length().is_some_and(|length| length - self.seconds() < LINE_UP)
+    }
+
+    /// Says which song is to follow this one. Call it again and again while it is near its end: it only
+    /// does something when that is another one than before.
+    pub fn line_up(&mut self, song: Option<(SongId, RefPath<'_>)>) {
+        if self.next.as_ref().map(|next| next.song) != song.map(|(id, _)| id) {
+            self.next = song.map(|(id, path)| Next { song: id, source: Source::open(path).ok() });
+        }
+    }
+
+    /// The song that began to be heard, after the one before ended. Only tells it once.
+    pub fn joined(&mut self) -> Option<SongId> {
+        self.joined.take()
+    }
+
+    /// Counts the next song as heard already, if its sound is in the queue. Whatever is done to the
+    /// song next is then done to that one.
+    pub fn settle(&mut self) {
+        if let Some(before) = self.before.take() {
+            self.joined = Some(before.then);
+        }
+    }
+
+    pub fn play_or_pause(&mut self) {
+        match self.state {
+            State::Playing => self.set_paused(true),
+            State::Paused => self.set_paused(false),
+            State::Stopped | State::Ended => self.restart(),
+            State::Failed(_) => {}
+        }
+    }
+
+    /// Stops, and goes back to the beginning.
+    pub fn stop(&mut self) {
+        if let State::Failed(_) = self.state {
+            return;
+        }
+        self.silence();
+        self.now.go_to_beginning();
+        self.state = State::Stopped;
+    }
+
+    /// Starts again from the beginning.
+    pub fn restart(&mut self) {
+        self.silence();
+        match self.now.restart() {
+            Ok(()) => self.set_paused(false),
+            Err(problem) => self.fail(problem),
+        }
+    }
+
+    pub fn pause_or_go_on(&mut self) {
+        if self.state == State::Playing || self.state == State::Paused {
+            self.play_or_pause();
+        }
+    }
+
+    /// Moves to this many seconds into the song. It does nothing until the song's length is known.
+    pub fn seek(&mut self, seconds: f64) {
+        if let (Some(length), false) = (self.length(), matches!(self.state, State::Failed(_))) {
+            self.wanted = Some(if seconds < 0.0 { 0.0 } else if seconds > length { length } else { seconds });
+        }
+    }
+
+    /// Moves this many seconds on, or back if it is negative.
+    pub fn nudge(&mut self, seconds: f64) {
+        if self.state != State::Playing && self.state != State::Paused {
+            return;
+        }
+        // At the very end there is nowhere to go on to. Jumping there again and again, while the key
+        // is held down, would keep the song from ending.
+        let now = self.seconds();
+        if seconds < 0.0 || self.length().is_some_and(|length| now + VERY_END < length) {
+            self.seek(now + seconds);
+        }
+    }
+
+    fn jump(&mut self, seconds: f64) {
+        let playing = self.state == State::Playing || self.state == State::Ended;
+        self.wanted = None;
+        match self.now.jump(seconds) {
+            Ok(true) => {
+                self.clear();
+                self.set_paused(!playing);
+                self.played = true;
+            }
+            Ok(false) => {}
+            Err(problem) => self.fail(problem),
+        }
+    }
+
+    /// Moves sound from the decoder to the speakers. Call this often; it never waits.
+    pub fn pump(&mut self) {
+        self.now.pump();
+        self.pump_next();
+        if let Some(seconds) = self.wanted {
+            if self.jumped.is_none_or(|at| at.elapsed() >= BETWEEN_JUMPS) {
+                self.jumped = Some(Instant::now());
+                self.jump(seconds);
+            }
+        }
+        // One that was paused at once still needs its format, to be moved around in.
+        if self.state == State::Playing || (self.state == State::Paused && self.sound.is_none()) {
+            if let Err(problem) = self.feed() {
+                self.fail(problem);
+            }
+        }
+        if self.before.is_some() && self.waiting() <= self.now.given() {
+            self.settle();
+        }
+    }
+
+    /// Learns the next song's format. Its sound then waits in the decoder.
+    fn pump_next(&mut self) {
+        let failed = match self.next.as_mut().and_then(|next| next.source.as_mut()) {
+            Some(source) => {
+                source.pump();
+                source.format().is_none() && source.pull(1).is_err()
+            }
+            None => return,
+        };
+        if let (true, Some(next)) = (failed, &mut self.next) {
+            next.source = None;
+        }
+    }
+
+    fn fail(&mut self, problem: Problem) {
+        self.silence();
+        self.now.stop_index();
+        self.sound = None;
+        self.state = State::Failed(problem);
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        if let Some(sound) = &self.sound {
+            sound.speaker.pause(paused);
+        }
+        self.patience.renew();
+        self.state = if paused { State::Paused } else { State::Playing };
+    }
+
+    /// Ends the decoder and drops what the speakers haven't played yet.
+    fn silence(&mut self) {
+        self.now.silence();
+        self.clear();
+    }
+
+    /// Drops what the speakers haven't played yet, and the song that was lined up.
+    fn clear(&mut self) {
+        self.next = None;
+        self.wanted = None;
+        if let Some(sound) = &self.sound {
+            sound.speaker.clear();
+        }
+        self.queued = 0;
+        self.dry = true;
+    }
+
+    fn feed(&mut self) -> Result<(), Problem> {
+        self.patience.look();
+        if let Some(sound) = &self.sound {
+            sound.speaker.check()?;
+        }
+        // Counts sound frames, as a frame of the song can have fewer bytes than one for the speakers.
+        let mut waiting = self.waiting() as usize;
+        if self.now.ended() {
+            self.join();
+        }
+        if waiting == 0 && self.now.ended() {
+            // A jump that waits may still lead back into the song.
+            if self.wanted.is_none() {
+                self.state = State::Ended;
+            }
+            return Ok(());
+        }
+        if waiting == 0 && !self.dry {
+            self.dry = true;
+            self.gaps += 1;
+        }
+
+        if self.gain.is_none() {
+            self.gain = self.now.level.gain();
+        }
+        loop {
+            if self.sound.is_some() && self.queued == 0 && self.mix.even && self.gain.is_none() {
+                // It is still being measured. If it started now, it would soon get louder or quieter.
+                self.patience.renew();
+                return Ok(());
+            }
+            let wanted = match &self.sound {
+                Some(sound) => {
+                    let ahead = sound.format.rate as usize * sound.speaker.ahead() / 1000;
+                    if waiting >= ahead {
+                        self.patience.renew();
+                        return Ok(());
+                    }
+                    (ahead - waiting) * sound.format.bytes_per_frame()
+                }
+                None => 1,
+            };
+            match self.now.pull(wanted)? {
+                Pulled::Nothing if self.patience.is_over(PATIENCE) => {
+                    return Err(Problem::song("The decoder is too slow or has stopped"));
+                }
+                Pulled::Nothing => return Ok(()),
+                Pulled::Format(format) => self.set_format(format)?,
+                Pulled::Sound(part) => {
+                    waiting += self.queue(part)?;
+                }
+                Pulled::End => {
+                    if !self.join() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Goes on with the next song's sound, if it is ready and the speakers can stay as they are.
+    fn join(&mut self) -> bool {
+        // One at a time: the song before has to be over first.
+        if self.wanted.is_some() || self.before.is_some() {
+            return false;
+        }
+        let format = self.sound.as_ref().map(|sound| sound.format);
+        let ready = self.next.as_ref().and_then(|next| next.source.as_ref()).is_some_and(|source| {
+            source.format() == format && source.level.gain().is_some()
+        });
+        if format.is_none() || !ready {
+            return false;
+        }
+        if let Some(Next { song, source: Some(source) }) = take(&mut self.next) {
+            let loud = self.ends_loud();
+            let before = replace(&mut self.now, source);
+            self.gain = self.next_gain(loud);
+            self.before = Some(Before { then: song, end: before.seconds(0), length: before.length(), kilobits: before.kilobits() });
+            self.played = false;
+            self.patience.renew();
+        }
+        true
+    }
+
+    /// Whether the last of what was queued can be heard.
+    fn ends_loud(&self) -> bool {
+        let count = if self.queued < LAST_SOUNDS { self.queued } else { LAST_SOUNDS };
+        (self.queued - count..self.queued).any(|frame| {
+            let sample = self.recent[(frame % RECENT as u64) as usize] as i32;
+            sample > QUIET || sample < -QUIET
+        })
+    }
+
+    /// For the song that has just followed another. After silence it gets its own. But if the one before was
+    /// cut off, as on a live album, both are played alike, or everybody would hear the sound jump.
+    fn next_gain(&self, after_loud: bool) -> Option<Gain> {
+        match self.gain {
+            Some(before) if after_loud && before.measured => {
+                let limit = self.now.level.limit();
+                Some(Gain { factor: if before.factor < limit { before.factor } else { limit }, ..before })
+            }
+            _ => self.now.level.gain(),
+        }
+    }
+
+    /// What the song is multiplied by to be as loud as others. None if that is off or not known yet.
+    pub fn even_gain(&self) -> Option<f64> {
+        if self.mix.even { self.gain.map(|gain| gain.factor) } else { None }
+    }
+
+    /// Opens the speakers for the first song.
+    fn set_format(&mut self, format: Format) -> Result<(), Problem> {
+        if self.sound.is_none() {
+            let speaker = Speaker::open(format.rate, &self.link)?;
+            speaker.set_mix(&self.mix);
+            speaker.pause(self.state == State::Paused);
+            self.sound = Some(Sound { speaker, format });
+        }
+        Ok(())
+    }
+
+    /// Queues this part of what the song has given. Returns how many sound frames it was.
+    fn queue(&mut self, part: Range<usize>) -> Result<usize, Problem>
+        ensures counted { (n : ℕ) → result ≡ Ok n → self.new.queued ≡ self.old.queued + n }
+        ensures bytes { (n : ℕ) → result ≡ Ok n → (n ≡ 0) ⊎ (length self.new.mixed ≡ 4 * n) }
+    {
+        let sound = match &self.sound {
+            Some(sound) => sound,
+            None => return Ok(0),
+        };
+        let size = sound.format.bytes_per_frame();
+        let frames = part.len() / size;
+        let bytes = &self.now.sound()[part];
+        remember(&mut self.recent, self.queued, bytes, size);
+        sound.speaker.mix(&self.mix).apply(self.gain.map_or(1.0, |gain| gain.factor), bytes, sound.format.channels as usize, &mut self.mixed);
+        sound.speaker.queue(&self.mixed)?;
+        self.now.done_with();
+        self.queued += frames as u64;
+        if self.now.given() >= sound.format.rate as u64 {
+            self.played = true;
+        }
+        if frames > 0 {
+            self.dry = false;
+        }
+        Ok(frames)
+    }
+}
+
+/// Mixes each frame of this sound into one number, and keeps it. `first` is the first one's place.
+fn remember(recent: &mut [i16], first: u64, sound: &[u8], frame_size: usize) {
+    let mut place = (first % RECENT as u64) as usize;
+    let mut at = 0;
+    while at < sound.len() {
+        let mut sum = 0;
+        let mut i = at;
+        while i < at + frame_size {
+            sum += i16::from_le_bytes([sound[i], sound[i + 1]]) as i32;
+            i += 2;
+        }
+        recent[place] = (sum / (frame_size / 2) as i32) as i16;
+        place = (place + 1) % RECENT;
+        at += frame_size;
+    }
+}

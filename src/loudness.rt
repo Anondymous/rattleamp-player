@@ -1,0 +1,139 @@
+//! How loud a song is, as the helper measures it, and what that means for playing all songs about equally
+//! loud. The unit of loudness is LUFS, as in ITU-R BS.1770: 0 is the loudest, and most music is from
+//! -20 to -6.
+
+use std::path::RefPath;
+use std::time::Duration;
+
+use crate::folder::open_song;
+use crate::message::Message;
+use crate::problem::Problem;
+use crate::process::Job;
+
+/// Songs are brought to this loudness. Most are louder, as only few could be turned up this much.
+const TARGET: f64 = -18.0;
+/// How much a song is turned up or down at most, in decibels.
+const MOST_UP: f64 = 12.0;
+const MOST_DOWN: f64 = 24.0;
+/// For a song that can't be measured. Most songs get about this, so it is not a shock.
+const UNKNOWN: f64 = 0.5;
+/// The sound waits for the number this long at most. It normally takes a part of a second.
+const PATIENCE: Duration = Duration::from_secs(3);
+
+/// The message: the loudness in hundredths, the highest sample, and whether the whole song was measured.
+const MESSAGE_BYTES: usize = 12;
+/// Nothing in the song was loud enough to measure.
+const SILENT: i32 = -7000;
+const LOUDEST: i32 = 1000;
+const HIGHEST: u32 = 32768;
+
+/// What to multiply a song by.
+#[derive(Clone, Copy)]
+pub struct Gain {
+    pub factor: f64,
+    /// Whether it was worked out from a song's loudness. If not, it says nothing about other songs.
+    pub measured: bool,
+}
+
+/// The helper's answer, once checked.
+struct Loudness {
+    hundredths: i32,
+    peak: u32,
+    whole: bool,
+}
+
+impl Loudness {
+    /// None if this isn't a proper message. A hostile helper can send anything.
+    fn read(message: &[u8]) -> Option<Loudness> {
+        if message.len() != MESSAGE_BYTES {
+            return None;
+        }
+        let number = |at: usize| [message[at], message[at + 1], message[at + 2], message[at + 3]];
+        let hundredths = i32::from_le_bytes(number(0));
+        let peak = u32::from_le_bytes(number(4));
+        let whole = u32::from_le_bytes(number(8));
+        if hundredths < SILENT || hundredths > LOUDEST || peak > HIGHEST || whole > 1 {
+            return None;
+        }
+        Some(Loudness { hundredths, peak, whole: whole == 1 })
+    }
+
+    /// The most that it can be multiplied by without cutting off its highest samples.
+    fn limit(&self) -> f64 {
+        if !self.whole {
+            // The rest may have higher ones.
+            1.0
+        } else if self.peak == 0 {
+            factor(MOST_UP)
+        } else {
+            HIGHEST as f64 / self.peak as f64
+        }
+    }
+
+    /// What brings it to the target, or as near as it can get.
+    fn gain(&self) -> Gain {
+        if self.hundredths == SILENT {
+            return Gain { factor: 1.0, measured: false };
+        }
+        let wanted = TARGET - self.hundredths as f64 / 100.0;
+        let held = if wanted > MOST_UP { MOST_UP } else if wanted < -MOST_DOWN { -MOST_DOWN } else { wanted };
+        let (gain, limit) = (factor(held), self.limit());
+        Gain { factor: if gain < limit { gain } else { limit }, measured: true }
+    }
+}
+
+/// Decibels as a number to multiply by.
+fn factor(decibels: f64) -> f64 {
+    const TEN: f64 = 10.0;
+    TEN.powf(decibels / 20.0)
+}
+
+pub enum Level {
+    Measuring(Message),
+    Known(Loudness),
+    Unknown,
+}
+
+impl Level {
+    /// Starts measuring a song.
+    pub fn start(path: RefPath<'_>) -> Level {
+        match start(path) {
+            Ok(message) => Level::Measuring(message),
+            Err(_) => Level::Unknown,
+        }
+    }
+
+    /// Call this often. It never waits.
+    pub fn pump(&mut self) {
+        let answer = match self {
+            Level::Measuring(message) => message.pump(),
+            _ => None,
+        };
+        match answer {
+            Some(Ok(message)) => *self = Loudness::read(&message).map_or(Level::Unknown, Level::Known),
+            Some(Err(_)) => *self = Level::Unknown,
+            None => {}
+        }
+    }
+
+    /// What to multiply the song by. None while it is being measured.
+    pub fn gain(&self) -> Option<Gain> {
+        match self {
+            Level::Measuring(_) => None,
+            Level::Known(loudness) => Some(loudness.gain()),
+            Level::Unknown => Some(Gain { factor: UNKNOWN, measured: false }),
+        }
+    }
+
+    /// The most that it can be multiplied by.
+    pub fn limit(&self) -> f64 {
+        match self {
+            Level::Known(loudness) => loudness.limit(),
+            _ => 1.0,
+        }
+    }
+}
+
+fn start(path: RefPath<'_>) -> Result<Message, Problem> {
+    Message::start(Job::Loudness, &open_song(path)?, MESSAGE_BYTES, PATIENCE)
+}

@@ -1,0 +1,26 @@
+//! Why a song isn't playing, and whose fault that is.
+
+#[derive(Clone, PartialEq)]
+pub enum Problem {
+    /// This song can't be played. Others may be fine.
+    Song(String),
+    /// Something else is wrong, such as the speakers, so trying other songs makes no sense.
+    Computer(String),
+}
+
+impl Problem {
+    pub fn song(words: &str) -> Problem {
+        Problem::Song(String::from(words))
+    }
+
+    pub fn computer(words: &str) -> Problem {
+        Problem::Computer(String::from(words))
+    }
+
+    pub fn words(&self) -> &str {
+        match self {
+            Problem::Song(words) => words.as_str(),
+            Problem::Computer(words) => words.as_str(),
+        }
+    }
+}

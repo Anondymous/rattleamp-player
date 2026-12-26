@@ -1,0 +1,192 @@
+//! Rattleamp: plays a folder of MP3s.
+
+#![dialect(Rust)]
+
+mod art;
+mod ask;
+mod browser;
+mod classic;
+mod clicks;
+mod controls;
+mod decoder;
+mod dock;
+mod finder;
+mod folder;
+mod info;
+mod layout;
+mod ledger;
+mod lengths;
+mod lists;
+mod loudness;
+mod letters;
+mod look;
+mod looks;
+mod menu;
+mod message;
+mod missing;
+mod mix;
+mod order;
+mod output;
+mod patience;
+mod player;
+mod playlist;
+mod problem;
+mod process;
+mod random;
+mod scene;
+mod sdl;
+mod search;
+mod shapes;
+mod skin;
+mod skins;
+mod songs;
+mod source;
+mod spectrum;
+mod testing;
+mod texts;
+mod titles;
+mod turns;
+mod view;
+mod wave;
+mod wire;
+
+use std::cell::RefCell;
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use browser::Browser;
+use controls::{Controls, Showing};
+use folder::{Found, Item};
+use lists::Lists;
+use looks::Looks;
+use output::Link;
+use playlist::Playlist;
+use scene::Scene;
+use sdl::Window;
+use skins::Skins;
+use spectrum::Spectrum;
+use testing::Report;
+
+/// How long one turn of the main loop may wait for a click or a key.
+const TURN_MILLISECONDS: i32 = 10;
+/// The same while titles are being found or missing files looked for, which goes in short steps.
+const SHORT_TURN: i32 = 1;
+
+fn main() {
+    if let Err(problem) = run() {
+        println!("{}", problem);
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let mut arguments = std::env::args_os().skip(1).peekable();
+    // Rattleamp.exe starts it like this. Without that, SDL plays the sound.
+    let in_windows = arguments.next_if(|word| word.to_string_lossy() == "--windows-sound").is_some();
+    let link = if in_windows {
+        match Link::new() {
+            Some(link) => Some(Rc::new(RefCell::new(link))),
+            None => return Err(String::from("Only Rattleamp.exe can start this with --windows-sound")),
+        }
+    } else {
+        None
+    };
+    let window = Window::open("Rattleamp", look::WINDOW_WIDTH, look::WINDOW_HEIGHT, look::FRAME, link.is_none())?;
+    let program = program_folder()?;
+    let mut playlist = Playlist::new(link.clone());
+    let mut controls = start(&mut arguments, &mut playlist, &program)?;
+    let mut looks = Looks::new(&window, &program, &controls)?;
+    let mut spectrum = Spectrum::new(&controls.layout);
+    let mut report = Report::new();
+
+    while !controls.closed {
+        let mut event = window.next_event(if playlist.titles_found() && !playlist.looking() { TURN_MILLISECONDS } else { SHORT_TURN });
+        while let Some((id, what)) = event {
+            if let Some(what) = looks.receive(id, what, &window, &mut controls, &mut playlist) {
+                controls.handle(what, &mut playlist, &window);
+            }
+            event = window.next_event(0);
+        }
+        controls.follow_mouse(&mut playlist, &window);
+        controls.skins.pump();
+        looks.follow(&window, &mut controls, &playlist, &mut spectrum)?;
+        if let Some(link) = &link {
+            link.borrow_mut().hear();
+        }
+        playlist.pump();
+        if let Some(link) = &link {
+            link.borrow_mut().send();
+        }
+        controls.follow(&mut playlist);
+        let on_screen = controls.on_screen(&playlist);
+        playlist.find_titles(&on_screen);
+        playlist.measure(&on_screen);
+        spectrum.pump(&playlist, controls.shape);
+        let scene = Scene::now(&playlist, &controls, &spectrum);
+        if report.finished(&playlist, &controls, &scene)? {
+            break;
+        }
+        looks.draw(&window, scene, &playlist, &controls, &spectrum);
+    }
+    Ok(())
+}
+
+/// Opens what the program was given: a folder of music, a playlist, or one song. A folder doesn't start playing
+/// by itself. With neither, it shows the home folder to choose from. "--skin NAME" before that starts
+/// with a skin.
+fn start<I: Iterator<Item = OsString>>(arguments: &mut I, playlist: &mut Playlist, program: &str) -> Result<Controls, String> {
+    let home = std::env::home_dir().unwrap_or(PathBuf::from("/"));
+    let mut skins = Skins::new(program, home.as_path().join("skins"));
+    let lists = Lists::new(home.as_path().join("playlists"));
+    let mut given = arguments.next();
+    if given.as_ref().is_some_and(|word| word.to_string_lossy() == "--skin") {
+        skins.refresh();
+        let name = arguments.next().unwrap_or_default();
+        if !skins.choose_name(&name.to_string_lossy()) {
+            return Err(format!("There is no skin called \"{}\"", folder::shown(&name.to_string_lossy())));
+        }
+        given = arguments.next();
+    }
+    let given = match given {
+        Some(given) => PathBuf::from(given),
+        None => home,
+    };
+    // From here on, what a playlist says about a song holds wherever this was started.
+    let given = std::fs::canonicalize(given.as_path()).unwrap_or(given);
+    if given.as_path().is_dir() {
+        let browser = Browser::new(given);
+        if let Ok(folder) = browser.here() {
+            playlist.load(folder.own_songs());
+        }
+        let showing = if playlist.songs().len() == 0 { Showing::Folders } else { Showing::Songs };
+        return Ok(Controls::new(browser, showing, skins, lists));
+    }
+    let around = match given.as_path().parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let is_list = given.as_path().extension().is_some_and(|ending| lists::ENDINGS.iter().any(|one| ending.eq_ignore_ascii_case(one)));
+    if is_list {
+        let read = lists::read(given.as_path())?;
+        let mut controls = Controls::new(Browser::new(around), Showing::Songs, skins, lists);
+        controls.note = read.note();
+        controls.take_songs(read.found, false, playlist);
+        return Ok(controls);
+    }
+    let name = folder::song_name(given.as_path());
+    playlist.load(Found { songs: vec![Item { path: given, name, within: String::new() }], all: true });
+    playlist.play_current();
+    Ok(Controls::new(Browser::new(around), Showing::Songs, skins, lists))
+}
+
+/// The folder that this program, its decoder and its font are in.
+fn program_folder() -> Result<String, String> {
+    match std::env::current_exe() {
+        Ok(own) => match own.as_path().parent() {
+            Some(folder) => Ok(folder.to_string_lossy().into_owned()),
+            None => Err(String::from("Can't find this program's folder")),
+        },
+        Err(_) => Err(String::from("Can't find this program's folder")),
+    }
+}

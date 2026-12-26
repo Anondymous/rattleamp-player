@@ -1,0 +1,231 @@
+// What can't be done from Rattle, or can't be promised from there.
+//
+// Rattle's proof check takes each of these functions at its word: that it is safe whatever it is given, as long
+// as each text ends with a zero byte and isn't very long (which the check proves of every call) and each pointer is one
+// that SDL gave out and hasn't taken back (which src/sdl.rt sees to). Whatever else could do harm, they check.
+
+#include <SDL.h>
+#include <SDL_syswm.h>
+#include <SDL_ttf.h>
+#include <X11/Xproto.h>
+#include <X11/Xutil.h>
+#include <limits.h>
+#include <stddef.h>
+
+static XErrorHandler usual_handler;
+
+// Without this, the player quits if something is sent to a window that is just gone. SDL does that by itself: it wakes
+// itself up with a message to one of our windows, which can arrive after that window has ended.
+static int forgive(Display *display, XErrorEvent *error) {
+    int gone = error->error_code == BadWindow || error->error_code == BadDrawable;
+    // A window that can't be seen can't get the keyboard.
+    int hidden = error->error_code == BadMatch && error->request_code == X_SetInputFocus;
+    return gone || hidden || !usual_handler ? 0 : usual_handler(display, error);
+}
+
+// How SDL is to treat the mouse, the screen and errors. Call this before it starts.
+void rattleamp_hints(void) {
+    // SDL passes every error on to the handler that it finds when it starts.
+    XErrorHandler before = XSetErrorHandler(forgive);
+    if (before != forgive) usual_handler = before;
+    // Without this, SDL drops a click that also gives the window focus.
+    SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
+    // With it, SDL can miss that a button is let go if a window changes its size meanwhile. It then also misses
+    // the next click. The desktop does the same without SDL's help.
+    SDL_SetHint(SDL_HINT_MOUSE_AUTO_CAPTURE, "0");
+    // Pictures go straight to the X server. SDL's other way is through OpenGL, which takes several times as long. SDL
+    // avoids that under WSL by itself, but may not see that it is there if WSL can't start Windows programs.
+    SDL_SetHint(SDL_HINT_FRAMEBUFFER_ACCELERATION, "0");
+}
+
+// SDL takes text without its length. These get that too, as it comes with any text from Rattle, and leave it out.
+SDL_Window *rattleamp_window(const char *title, size_t length, int x, int y, int w, int h, Uint32 flags) {
+    (void)length;
+    return SDL_CreateWindow(title, x, y, w, h, flags);
+}
+
+// A window that belongs to another: it stays over that one, and has no place of its own in the taskbar.
+// SDL also has "utility" windows for this, but WSL shows those without ever telling Linux where they are. The mouse then
+// can't click in them or drag them, and asking where it is gives nonsense while it is over one.
+SDL_Window *rattleamp_window_of(SDL_Window *owner, const char *title, size_t length, int x, int y, int w, int h, Uint32 flags) {
+    (void)length;
+    SDL_Window *window = SDL_CreateWindow(title, x, y, w, h, flags | SDL_WINDOW_HIDDEN);
+    if (!window) return NULL;
+    // The desktop only looks at this when the window first shows.
+    SDL_SetWindowModalFor(window, owner);
+    SDL_ShowWindow(window);
+    return window;
+}
+
+// Drawing for a window. It is always SDL's own, without the graphics card, which under WSL takes about four times as
+// much processor time. The promises in src/sdl.rt about drawing are only checked for this one.
+SDL_Renderer *rattleamp_renderer(SDL_Window *window) {
+    return SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
+}
+
+TTF_Font *rattleamp_font(const char *file, size_t length, int size) {
+    (void)length;
+    return TTF_OpenFont(file, size);
+}
+
+SDL_Surface *rattleamp_write(TTF_Font *font, const char *text, size_t length, SDL_Color color) {
+    (void)length;
+    return TTF_RenderUTF8_Blended(font, text, color);
+}
+
+int rattleamp_measure(TTF_Font *font, const char *text, size_t length, int width, int *count) {
+    (void)length;
+    return TTF_MeasureUTF8(font, text, width, NULL, count);
+}
+
+// A picture from 4 bytes a pixel: red, green, blue, alpha. SDL reads w * h * 4 bytes, so there have to be that many.
+SDL_Texture *rattleamp_picture(SDL_Renderer *renderer, int w, int h, const Uint8 *pixels, size_t length) {
+    if (w <= 0 || h <= 0 || w > INT_MAX / 4 || length != (size_t)w * (size_t)h * 4) {
+        SDL_SetError("A picture has the wrong size");
+        return NULL;
+    }
+    SDL_Texture *texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, w, h);
+    if (!texture) return NULL;
+    SDL_UpdateTexture(texture, NULL, pixels, w * 4);
+    SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND);
+    return texture;
+}
+
+// The speakers, for stereo sound that SDL is handed and never asks for. 0 if they can't be used.
+SDL_AudioDeviceID rattleamp_speakers(int rate, Uint16 samples) {
+    // SDL checks neither of these. With odd ones it can wait for ever.
+    if (rate < 8000 || rate > 192000 || samples < 128 || samples > 8192 || (samples & (samples - 1))) {
+        SDL_SetError("The speakers can't play at this rate");
+        return 0;
+    }
+    SDL_AudioSpec wanted = { .freq = rate, .format = AUDIO_S16LSB, .channels = 2, .samples = samples };
+    // With no changes allowed, SDL converts from this format to the speakers' own.
+    return SDL_OpenAudioDevice(NULL, 0, &wanted, NULL, 0);
+}
+
+// Lets the desktop move a window when its title bar is dragged, the same way as for any other
+// window. Moving it from the program instead is very slow under WSL.
+//
+// SDL only offers this through a function that it calls on each click. It has to be in C, because C
+// must never call into Rattle.
+
+enum { WINDOWS = 3, AREAS = 4 };
+
+static struct areas { int count; SDL_Rect area[AREAS]; } windows[WINDOWS];
+
+// Rattle's proof check takes it as given that these are the same on both sides.
+_Static_assert(sizeof(SDL_Event) == 56 && _Alignof(SDL_Event) == 8, "RawEvent in src/sdl.rt");
+_Static_assert(sizeof(SDL_Rect) == 16 && offsetof(SDL_Rect, w) == 8 && offsetof(SDL_Rect, h) == 12, "Rect");
+_Static_assert(sizeof(SDL_Color) == 4 && offsetof(SDL_Color, b) == 2 && offsetof(SDL_Color, a) == 3, "Color");
+_Static_assert(sizeof(int) == 4 && sizeof(size_t) == 8, "c_int and lengths");
+
+static SDL_HitTestResult hit(SDL_Window *window, const SDL_Point *place, void *data) {
+    (void)window;
+    const struct areas *areas = data;
+    for (int i = 0; i < areas->count; i++) {
+        if (SDL_PointInRect(place, &areas->area[i])) return SDL_HITTEST_DRAGGABLE;
+    }
+    return SDL_HITTEST_NORMAL;
+}
+
+// Each window has its own `which`, from 0 up to, but not including, WINDOWS.
+void rattleamp_drag_by(SDL_Window *window, int which, const SDL_Rect *areas, size_t count) {
+    if (which < 0 || which >= WINDOWS || count > AREAS) return;
+    for (size_t i = 0; i < count; i++) windows[which].area[i] = areas[i];
+    windows[which].count = (int)count;
+    SDL_SetWindowHitTest(window, hit, &windows[which]);
+}
+
+// While a window changes its size under a held button, the X server can stop telling it about the mouse. Then
+// SDL never hears that the button was let go, and takes the next click for the same one, so it would do
+// nothing. This tells SDL. If the real news still comes, SDL ignores the second one.
+static void let_go(Display *display, Window window) {
+    XEvent event = { .xbutton = { .type = ButtonRelease, .window = window, .button = Button1, .state = Button1Mask } };
+    XSendEvent(display, window, False, ButtonReleaseMask, &event);
+    XFlush(display);
+}
+
+// Where the mouse is on the screen now, and whether its left button is down. While a button is held, SDL's
+// own answer can be old, and its events stop at the window's edge. So this asks the X server, and only SDL
+// if there is none.
+int rattleamp_mouse(SDL_Window *window, int *x, int *y) {
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (SDL_GetWindowWMInfo(window, &info) && info.subsystem == SDL_SYSWM_X11) {
+        Display *display = info.info.x11.display;
+        Window root, child;
+        int inside_x, inside_y;
+        unsigned buttons;
+        if (XQueryPointer(display, info.info.x11.window, &root, &child, x, y, &inside_x, &inside_y, &buttons)) {
+            int down = (buttons & Button1Mask) != 0;
+            if (!down && (SDL_GetMouseState(NULL, NULL) & SDL_BUTTON_LMASK)) let_go(display, info.info.x11.window);
+            return down;
+        }
+    }
+    return (SDL_GetGlobalMouseState(x, y) & SDL_BUTTON_LMASK) != 0;
+}
+
+// Gives a window another size, and leaves its corner where it is. SDL's own way also moves the window, to where it was less
+// the size of its frame. WSL says that every window has one, also those without, so with SDL's way a window goes up and
+// left each time.
+void rattleamp_resize(SDL_Window *window, int w, int h) {
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (!SDL_GetWindowWMInfo(window, &info) || info.subsystem != SDL_SYSWM_X11) {
+        SDL_SetWindowSize(window, w, h);
+        return;
+    }
+    Display *display = info.info.x11.display;
+    Window id = info.info.x11.window;
+    XSizeHints *hints = XAllocSizeHints();
+    if (!hints) return;
+    long given;
+    XGetWMNormalHints(display, id, hints, &given);
+    // These say that the user can't resize it.
+    hints->min_width = hints->max_width = w;
+    hints->min_height = hints->max_height = h;
+    hints->flags |= PMinSize | PMaxSize;
+    XSetWMNormalHints(display, id, hints);
+    XFree(hints);
+    XResizeWindow(display, id, w, h);
+    // The desktop does it, mostly within a millisecond or two. Drawing before that would be for the old size.
+    for (int waited = 0; waited < 100; waited++) {
+        XWindowAttributes now;
+        XSync(display, False);
+        if (!XGetWindowAttributes(display, id, &now) || (now.width == w && now.height == h)) break;
+        SDL_Delay(1);
+    }
+    // Now SDL hears of it.
+    SDL_PumpEvents();
+}
+
+// Puts what was drawn in these parts of the window on the screen, and only that. SDL's own way sends the whole window each
+// time, all the way to Windows.
+void rattleamp_show(SDL_Window *window, SDL_Renderer *renderer, const SDL_Rect *areas, size_t count) {
+    enum { MOST = 16 };
+    SDL_Rect parts[MOST], whole = { 0, 0, 0, 0 };
+    int shown = 0;
+    SDL_GetWindowSize(window, &whole.w, &whole.h);
+    SDL_RenderFlush(renderer);
+    if (count > MOST) areas = &whole, count = 1;
+    for (size_t i = 0; i < count; i++) {
+        // SDL adds these up without checking.
+        long long left = SDL_max(areas[i].x, 0), right = SDL_min((long long)areas[i].x + areas[i].w, whole.w);
+        long long top = SDL_max(areas[i].y, 0), bottom = SDL_min((long long)areas[i].y + areas[i].h, whole.h);
+        if (left < right && top < bottom) parts[shown++] = (SDL_Rect){ (int)left, (int)top, (int)(right - left), (int)(bottom - top) };
+    }
+    if (shown > 0) SDL_UpdateWindowSurfaceRects(window, parts, shown);
+}
+
+// Moves a window without waiting for the desktop to do it. SDL's own way waits until it has, which can take a
+// tenth of a second under WSL, so a window that has to follow the mouse would jump.
+void rattleamp_move(SDL_Window *window, int x, int y) {
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (SDL_GetWindowWMInfo(window, &info) && info.subsystem == SDL_SYSWM_X11) {
+        XMoveWindow(info.info.x11.display, info.info.x11.window, x, y);
+        XFlush(info.info.x11.display);
+    } else {
+        SDL_SetWindowPosition(window, x, y);
+    }
+}

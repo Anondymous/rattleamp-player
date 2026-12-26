@@ -1,0 +1,34 @@
+//! Random numbers, good enough for music: the well known "xorshift".
+
+use std::os::linux::getrandom;
+
+pub struct Random {
+    /// The last number. Never 0.
+    last: u64,
+}
+
+impl Random {
+    pub fn new() -> Random {
+        let mut bytes = [0u8; 8];
+        getrandom(&mut bytes, 0);
+        // If that fails, the numbers are the same each time, which does no harm.
+        Random { last: u64::from_le_bytes(bytes) | 1 }
+    }
+
+    fn number(&mut self) -> u64 {
+        self.last ^= self.last << 13;
+        self.last ^= self.last >> 7;
+        self.last ^= self.last << 17;
+        self.last
+    }
+
+    /// Puts these in a random order.
+    pub fn mix<T>(&mut self, things: &mut [T]) {
+        let mut left = things.len();
+        while left > 1 {
+            let pick = (self.number() % left as u64) as usize;
+            left -= 1;
+            things.swap(left, pick);
+        }
+    }
+}

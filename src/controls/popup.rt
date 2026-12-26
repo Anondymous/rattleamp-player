@@ -1,0 +1,100 @@
+//! The keys under the list open a stack of more keys above them, as in Winamp, and some of those a list beside them.
+
+use super::{Controls, Held, Key};
+use crate::menu::{Does, Stack};
+use crate::playlist::Playlist;
+
+/// A place in an open popup: an item of the stack, or a row of the list beside it.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Spot { Item(usize), Row(usize) }
+
+pub struct Popup {
+    pub stack: Stack,
+    /// The item that has its list open.
+    pub fly: Option<usize>,
+    /// What the mouse is on.
+    pub over: Option<Spot>,
+}
+
+impl Controls {
+    fn spot_at(&self, x: i32, y: i32) -> Option<Spot> {
+        let popup = self.popup.as_ref()?;
+        if !self.layout.list.contains(x, y) {
+            return None;
+        }
+        if let Some(item) = popup.fly {
+            if let Some(row) = self.layout.fly_rows(popup.stack, item).iter().position(|area| area.contains(x, y)) {
+                return Some(Spot::Row(row));
+            }
+        }
+        self.layout.stack_items(popup.stack).iter().position(|area| area.contains(x, y)).map(Spot::Item)
+    }
+
+    /// The mouse went down. True if that was for the popup, or only closed it.
+    pub fn popup_pressed(&mut self, x: i32, y: i32, playlist: &Playlist) -> bool {
+        let key = match self.layout.key_at(x, y) {
+            Some((Key::Stack(stack), _)) => Some(stack),
+            _ => None,
+        };
+        let open = self.popup.as_ref().map(|popup| popup.stack);
+        if self.spot_at(x, y).is_some() {
+            self.held = Held::Popup { opening: false };
+            self.popup_moved(x, y);
+            return true;
+        }
+        self.popup = None;
+        match key {
+            Some(stack) if open != Some(stack) => {
+                // It is about the songs, so these show again.
+                self.back_to_songs(playlist);
+                self.popup = Some(Popup { stack, fly: None, over: None });
+                self.held = Held::Popup { opening: true };
+                true
+            }
+            _ => open.is_some(),
+        }
+    }
+
+    /// Being on an item is enough to open its list.
+    pub fn popup_moved(&mut self, x: i32, y: i32) {
+        let over = self.spot_at(x, y);
+        let open = self.popup.as_ref().map(|popup| Key::Stack(popup.stack));
+        let on_key = open.is_some() && self.layout.key_at(x, y).map(|(key, _)| key) == open;
+        if let Held::Popup { opening } = &mut self.held {
+            *opening = *opening && on_key;
+        }
+        if let Some(popup) = &mut self.popup {
+            popup.over = over;
+            if let Some(Spot::Item(item)) = over {
+                popup.fly = if popup.stack.flyout(item).is_empty() { None } else { Some(item) };
+            }
+        }
+    }
+
+    /// The mouse was let go. So one can click twice, or press, go to an item, and let go there.
+    pub fn popup_released(&mut self, x: i32, y: i32, playlist: &mut Playlist) {
+        // The click that opens the stack does nothing else, even if an item is on its key now.
+        if let Held::Popup { opening: true } = self.held {
+            return;
+        }
+        let spot = self.spot_at(x, y);
+        let popup = match self.popup.take() {
+            Some(popup) => popup,
+            None => return,
+        };
+        let action = match (spot, popup.fly) {
+            (Some(Spot::Row(row)), Some(item)) => popup.stack.flyout(item).get(row).copied(),
+            (Some(Spot::Item(item)), _) => match popup.stack.items().get(item).map(|item| &item.does) {
+                Some(Does::Act(action)) => Some(*action),
+                _ => {
+                    self.popup = Some(popup);
+                    None
+                }
+            },
+            _ => None,
+        };
+        if let Some(action) = action {
+            self.act(action, playlist);
+        }
+    }
+}

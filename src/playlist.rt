@@ -1,0 +1,692 @@
+//! The songs, which one is on, and moving from one to the next.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use crate::decoder::Format;
+use crate::folder::Found;
+use crate::lengths::Lengths;
+use crate::missing::Missing;
+use crate::order::Order;
+use crate::output::Link;
+use crate::mix::{LOUDEST, Mix, ONE_SIDE};
+use crate::player::{Player, State};
+use crate::problem::Problem;
+use crate::random::Random;
+use crate::songs::{Song, SongId, Songs, Sort};
+use crate::titles::Titles;
+
+/// How the song that is on was reached. If it can't be played, that says what to do next.
+#[derive(Clone, Copy, PartialEq)]
+enum Reached { Chosen, Forward, Backward }
+
+enum On {
+    /// Nothing has been started yet.
+    Nothing,
+    /// The next `pump` starts the song that is on.
+    Wanted,
+    Song(Player),
+    /// The song stopped, or never started.
+    Failed(Problem),
+}
+
+pub struct Playlist {
+    songs: Songs,
+    /// False if there were too many songs to list.
+    pub all: bool,
+    random: Random,
+    lengths: Lengths,
+    titles: Titles,
+    /// How many songs have got their title from a tag.
+    named: usize,
+    order: Order,
+    on: On,
+    /// The song that is on, if it was taken out of the list meanwhile. It goes on to its end all the same: what is done to
+    /// the list never changes the sound. This is dropped in the same `pump` that sees the end, or when anything else starts.
+    taken_out: Option<Song>,
+    reached: Reached,
+    /// Whether the end of the song that is on has been dealt with.
+    ended: bool,
+    /// How many songs in a row have failed, or were over at once. When it is all of them, play stops.
+    failures: usize,
+    mix: Mix,
+    /// Whether to stop when the song that is on ends.
+    stop_after: bool,
+    /// There while it looks for songs whose files are gone.
+    missing: Option<Missing>,
+    /// To Rattleamp.exe, if that plays the sound.
+    link: Option<Rc<RefCell<Link>>>,
+}
+
+impl Playlist {
+    pub fn new(link: Option<Rc<RefCell<Link>>>) -> Playlist {
+        Playlist {
+            songs: Songs::new(),
+            all: true,
+            random: Random::new(),
+            lengths: Lengths::new(),
+            titles: Titles::new(),
+            named: 0,
+            order: Order::new(),
+            on: On::Nothing,
+            taken_out: None,
+            reached: Reached::Chosen,
+            ended: false,
+            failures: 0,
+            mix: Mix::new(),
+            stop_after: false,
+            missing: None,
+            link,
+        }
+    }
+
+    /// Replaces all the songs, and stops.
+    pub fn load(&mut self, found: Found) {
+        self.on = On::Nothing;
+        self.forget_taken_out();
+        self.missing = None;
+        self.change(|songs, _| songs.remove_all());
+        self.all = true;
+        self.add(found);
+    }
+
+    /// Adds songs at the end.
+    pub fn add(&mut self, found: Found) {
+        let mut room = true;
+        self.change(|songs, _| room = songs.add(found.songs));
+        self.all = self.all && found.all && room;
+    }
+
+    pub fn remove_all(&mut self) {
+        self.missing = None;
+        self.change(|songs, _| songs.remove_all());
+        self.all = true;
+    }
+
+    pub fn remove_selected(&mut self) {
+        self.change(|songs, _| songs.remove_selected());
+    }
+
+    /// Removes all but the selected songs.
+    pub fn crop(&mut self) {
+        self.change(|songs, _| songs.crop());
+    }
+
+    /// Leaves one of each song. If one of them is on, it is that one, so the music goes on.
+    pub fn remove_doubles(&mut self) {
+        let doubles = self.songs.doubles(self.on());
+        self.change(|songs, _| songs.remove(&doubles));
+    }
+
+    /// Starts to look for songs whose files are gone. `missing_removed` tells when it has finished.
+    pub fn remove_missing(&mut self) {
+        self.missing = Some(Missing::new(&self.songs));
+    }
+
+    pub fn looking(&self) -> bool {
+        self.missing.is_some()
+    }
+
+    /// Goes on looking. Once every song has been looked at, takes out the missing ones and says how many there were.
+    pub fn missing_removed(&mut self) -> Option<usize> {
+        let missing = self.missing.as_mut()?;
+        if !missing.pump(&self.songs) {
+            return None;
+        }
+        let before = self.songs.len();
+        let gone = self.missing.take()?.gone;
+        self.change(|songs, _| songs.remove(&gone));
+        Some(before - self.songs.len())
+    }
+
+    pub fn move_selected(&mut self, up: bool) {
+        self.change(|songs, _| songs.move_selected(up));
+    }
+
+    /// Moves the selected songs this many places down, or up if it is less than 0. If there is less room, only so far.
+    pub fn shift_selected(&mut self, by: i64) {
+        // While songs are dragged against an end, this comes again and again.
+        if self.songs.room_for(by) != 0 {
+            self.change(|songs, _| songs.shift_selected(by));
+        }
+    }
+
+    /// Puts the selected songs at the end of the queue, in the order of the list. If all of them are in it already, takes
+    /// them out. False if there was no room for all of them.
+    pub fn queue_selected(&mut self) -> bool {
+        let selected: Vec<SongId> = self.songs.list().iter().filter(|song| song.selected).map(|song| song.id).collect();
+        let out = selected.iter().all(|song| self.turn(*song).is_some());
+        let mut room = true;
+        for song in selected {
+            if out || self.turn(song).is_none() {
+                self.queue_or_not(song);
+                room = room && (out || self.turn(song).is_some());
+            }
+        }
+        room
+    }
+
+    /// Has this song play right after the one that is on, unless others are queued. False if it is the one that is on.
+    pub fn move_after_current(&mut self, song: SongId) -> bool {
+        let current = match self.current() {
+            Some(current) if self.on() != Some(song) && self.songs.has(song) => current,
+            _ => return false,
+        };
+        if current != song {
+            let before = self.order.waits();
+            self.change(|songs, _| { songs.move_beside(song, current, before); });
+        }
+        self.order.put_next(song);
+        true
+    }
+
+    pub fn sort(&mut self, how: Sort) {
+        self.change(|songs, random| songs.sort(how, random));
+    }
+
+    /// Every change to which songs there are, and where, goes through here. It never touches the sound: a song that plays or
+    /// is paused goes on, also if it was taken out. Then what took its place in the order comes next.
+    fn change<F: FnOnce(&mut Songs, &mut Random)>(&mut self, how: F) {
+        let before = self.order.current();
+        let after = self.order.after(&self.songs);
+        let on = match self.state() {
+            State::Playing | State::Paused => self.on_song().cloned(),
+            // One that just broke is still for `pump` to deal with.
+            _ => self.taken_out.clone(),
+        };
+        how(&mut self.songs, &mut self.random);
+        let plays_on = on.as_ref().is_some_and(|song| !self.songs.has(song.id));
+        self.order.mend(&self.songs, &after, plays_on, &mut self.random);
+        if plays_on {
+            self.taken_out = on;
+        } else if self.order.current() != before {
+            // Nothing was on. What there was, was about the song that is gone.
+            self.stop_after = false;
+            self.on = On::Nothing;
+        }
+    }
+
+    /// The song that is on is one from the list again, or is about to be.
+    fn forget_taken_out(&mut self) {
+        if self.taken_out.take().is_some() {
+            self.order.arrive();
+        }
+    }
+
+    /// If the song that is on was taken out of the list, it is over, and nothing is on. Says whether it was.
+    fn end_taken_out(&mut self) -> bool {
+        let was = self.taken_out.is_some();
+        if was {
+            self.forget_taken_out();
+            self.on = On::Nothing;
+        }
+        was
+    }
+
+    pub fn select(&mut self, id: SongId, on: bool) {
+        if let Some(song) = self.songs.get_mut(id) {
+            song.selected = on;
+        }
+    }
+
+    pub fn select_all(&mut self, on: bool) {
+        self.select_only(if on { Some((0, self.songs.len())) } else { None });
+    }
+
+    /// Selects those that are not selected, and the other way round.
+    pub fn invert_selected(&mut self) {
+        for place in 0..self.songs.len() {
+            if let Some(song) = self.songs.at_mut(place) {
+                song.selected = !song.selected;
+            }
+        }
+    }
+
+    /// Selects the songs from the first of these places up to the second, and no others.
+    pub fn select_only(&mut self, places: Option<(usize, usize)>) {
+        for place in 0..self.songs.len() {
+            if let Some(song) = self.songs.at_mut(place) {
+                song.selected = places.is_some_and(|(first, last)| place >= first && place <= last);
+            }
+        }
+    }
+
+    pub fn songs(&self) -> &Songs {
+        &self.songs
+    }
+
+    /// The song that is on, or would be. It can be one that was taken out of the list. None if there are no songs.
+    pub fn on(&self) -> Option<SongId> {
+        self.on_song().map(|song| song.id)
+    }
+
+    pub fn on_song(&self) -> Option<&Song> {
+        self.taken_out.as_ref().or(self.current().and_then(|song| self.songs.get(song)))
+    }
+
+    /// Its place in the list. None if it was taken out, or if there are no songs.
+    pub fn on_place(&self) -> Option<usize> {
+        self.on().and_then(|song| self.songs.place(song))
+    }
+
+    /// Where we are in the list: the song that is on, or if that was taken out, one beside where it was. None if there are
+    /// no songs.
+    pub fn current(&self) -> Option<SongId> {
+        self.order.current()
+    }
+
+    /// Where that one is in the list now. 0 if there are no songs.
+    pub fn current_place(&self) -> usize {
+        self.current().and_then(|song| self.songs.place(song)).unwrap_or(0)
+    }
+
+    fn current_song(&mut self) -> Option<&mut Song> {
+        let current = self.current()?;
+        self.songs.get_mut(current)
+    }
+
+    pub fn volume(&self) -> u32 {
+        self.mix.volume
+    }
+
+    pub fn set_volume(&mut self, volume: u32) {
+        self.mix.volume = if volume > LOUDEST { LOUDEST } else { volume };
+        self.set_mix();
+    }
+
+    pub fn balance(&self) -> i32 {
+        self.mix.balance
+    }
+
+    pub fn set_balance(&mut self, balance: i32) {
+        self.mix.balance = if balance > ONE_SIDE { ONE_SIDE } else if balance < -ONE_SIDE { -ONE_SIDE } else { balance };
+        self.set_mix();
+    }
+
+    /// Whether all songs are played about equally loud.
+    pub fn even(&self) -> bool {
+        self.mix.even
+    }
+
+    pub fn toggle_even(&mut self) {
+        self.mix.even = !self.mix.even;
+        self.set_mix();
+    }
+
+    /// What the song is multiplied by for that, once known.
+    pub fn even_gain(&self) -> Option<f64> {
+        match &self.on {
+            On::Song(player) => player.even_gain(),
+            _ => None,
+        }
+    }
+
+    fn set_mix(&mut self) {
+        if let On::Song(player) = &mut self.on {
+            player.set_mix(self.mix);
+        }
+    }
+
+    pub fn state(&self) -> State {
+        match &self.on {
+            On::Nothing => State::Stopped,
+            On::Wanted => State::Playing,
+            On::Song(player) => player.state().clone(),
+            On::Failed(problem) => State::Failed(problem.clone()),
+        }
+    }
+
+    pub fn seconds(&self) -> f64 {
+        match &self.on {
+            On::Song(player) => player.seconds(),
+            _ => 0.0,
+        }
+    }
+
+    /// The current song's length, if it can be moved around in.
+    pub fn length(&self) -> Option<f64> {
+        match &self.on {
+            On::Song(player) => player.length(),
+            _ => None,
+        }
+    }
+
+    /// The current song's format, once known.
+    pub fn format(&self) -> Option<Format> {
+        match &self.on {
+            On::Song(player) => player.format(),
+            _ => None,
+        }
+    }
+
+    pub fn kilobits(&self) -> Option<u32> {
+        match &self.on {
+            On::Song(player) => player.kilobits(),
+            _ => None,
+        }
+    }
+
+    /// See `Player::heard`.
+    pub fn heard(&self, out: &mut [f64]) -> Option<u32> {
+        match &self.on {
+            On::Song(player) => player.heard(out),
+            _ => None,
+        }
+    }
+
+    /// Who plays the sound, and how that goes.
+    pub fn sound_words(&self) -> String {
+        match &self.link {
+            Some(link) => link.borrow().words(),
+            None => String::from("Sound: through Linux"),
+        }
+    }
+
+    pub fn gaps(&self) -> usize {
+        match &self.on {
+            On::Song(player) => player.gaps(),
+            _ => 0,
+        }
+    }
+
+    pub fn seek(&mut self, seconds: f64) {
+        self.settle();
+        if let On::Song(player) = &mut self.on {
+            player.seek(seconds);
+        }
+    }
+
+    /// Moves this many seconds on in the song, or back if it is negative.
+    pub fn nudge(&mut self, seconds: f64) {
+        self.settle();
+        if let On::Song(player) = &mut self.on {
+            player.nudge(seconds);
+        }
+    }
+
+    pub fn play(&mut self, song: SongId) {
+        if self.songs.has(song) {
+            self.order.jump(song);
+            self.failures = 0;
+            self.start(Reached::Chosen);
+        }
+    }
+
+    /// Plays the song that we are at.
+    pub fn play_current(&mut self) {
+        if let Some(song) = self.current() {
+            self.play(song);
+        }
+    }
+
+    pub fn next(&mut self) {
+        self.failures = 0;
+        self.go_on();
+    }
+
+    pub fn previous(&mut self) {
+        self.failures = 0;
+        self.go_back();
+    }
+
+    pub fn play_or_pause(&mut self) {
+        self.settle();
+        match &mut self.on {
+            On::Song(player) => player.play_or_pause(),
+            // It is about to start.
+            On::Wanted if self.taken_out.is_some() => {}
+            _ => self.play_current(),
+        }
+    }
+
+    /// Goes on if paused. Otherwise plays the current song from the beginning.
+    pub fn play_again(&mut self) {
+        self.settle();
+        match &mut self.on {
+            On::Song(player) if *player.state() == State::Paused => player.play_or_pause(),
+            On::Song(player) if *player.state() == State::Playing => player.restart(),
+            _ => self.play_or_pause(),
+        }
+    }
+
+    pub fn pause_or_go_on(&mut self) {
+        if let On::Song(player) = &mut self.on {
+            player.pause_or_go_on();
+        }
+    }
+
+    pub fn shuffle(&self) -> bool {
+        self.order.shuffle()
+    }
+
+    pub fn toggle_shuffle(&mut self) {
+        self.order.set_shuffle(!self.order.shuffle(), &self.songs, &mut self.random);
+    }
+
+    /// Puts a song at the end of the queue, or takes it out if it is in it.
+    pub fn queue_or_not(&mut self, song: SongId) {
+        if self.songs.has(song) {
+            self.order.queue_or_not(song);
+        }
+    }
+
+    /// This song's turn in the queue, counted from 1.
+    pub fn turn(&self, song: SongId) -> Option<usize> {
+        self.order.turn(song)
+    }
+
+    pub fn repeat(&self) -> bool {
+        self.order.repeat
+    }
+
+    /// Whether it stops when the song that is on ends.
+    pub fn stops_after(&self) -> bool {
+        self.stop_after
+    }
+
+    pub fn toggle_stop_after(&mut self) {
+        self.stop_after = !self.stop_after && self.on().is_some();
+    }
+
+    pub fn toggle_repeat(&mut self) {
+        self.order.repeat = !self.order.repeat;
+    }
+
+    pub fn stop(&mut self) {
+        self.settle();
+        // It has no place to start from again.
+        if self.end_taken_out() {
+            self.stop_after = false;
+            return;
+        }
+        match &mut self.on {
+            On::Song(player) => player.stop(),
+            On::Wanted => self.on = On::Nothing,
+            _ => {}
+        }
+    }
+
+    /// Keeps the sound going, and moves on when a song ends. Call this often. It starts at most one
+    /// song each time, so neither a folder of damaged songs nor fast clicks freeze the window.
+    pub fn pump(&mut self) {
+        if let On::Wanted = self.on {
+            let (mix, link) = (self.mix, self.link.clone());
+            match self.on_song().map(|song| Player::start(song.item.path.as_path(), mix, link)) {
+                Some(Ok(player)) => self.on = On::Song(player),
+                Some(Err(problem)) => return self.fail(problem),
+                None => self.on = On::Nothing,
+            }
+        }
+        self.line_up();
+        if let On::Song(player) = &mut self.on {
+            player.pump();
+        }
+        self.follow_join();
+        if let On::Song(player) = &mut self.on {
+            if player.seconds() > 0.0 {
+                // It played, so if it breaks later on, the next song follows.
+                self.reached = Reached::Forward;
+            }
+            let played = player.played;
+            if played {
+                self.failures = 0;
+            }
+            match player.state().clone() {
+                State::Ended if !self.ended => {
+                    self.ended = true;
+                    if self.stop_after {
+                        // It waits at the next song.
+                        self.stop_after = false;
+                        let more = self.order.next(&self.songs, &mut self.random);
+                        let ended = self.end_taken_out();
+                        if more && !ended {
+                            self.on = On::Nothing;
+                        }
+                    } else if played || self.taken_out.is_some() || self.one_more_failure() {
+                        self.go_on();
+                        // If nothing followed, it is still there.
+                        self.end_taken_out();
+                    }
+                }
+                State::Ended => {}
+                State::Failed(problem) => self.fail(problem),
+                _ => self.ended = false,
+            }
+        }
+    }
+
+    /// Tells the player which song comes next, once it is near the end of this one. This is worked out
+    /// again each time, so whatever changes the order needs no thought here.
+    fn line_up(&mut self) {
+        if let On::Song(player) = &mut self.on {
+            if player.near_end() {
+                let next = if self.stop_after { None } else { self.order.peek(&self.songs).and_then(|id| self.songs.get(id)) };
+                player.line_up(next.map(|song| (song.id, song.item.path.as_path())));
+            }
+        }
+    }
+
+    /// If the player has gone on to the next song by itself, so does the list.
+    fn follow_join(&mut self) {
+        let song = match &mut self.on {
+            On::Song(player) => player.joined(),
+            _ => None,
+        };
+        if let Some(song) = song {
+            let more = self.order.next(&self.songs, &mut self.random);
+            self.forget_taken_out();
+            if !more || self.stop_after {
+                // This was asked for, or the rest of the songs went away, in the last moment.
+                self.stop_after = false;
+                self.on = On::Nothing;
+                return;
+            }
+            if self.order.current() != Some(song) {
+                // The list was changed in the last moment.
+                return self.start(Reached::Forward);
+            }
+            self.reached = Reached::Forward;
+            self.failures = 0;
+            if let Some(song) = self.current_song() {
+                song.damaged = false;
+            }
+        }
+    }
+
+    /// What is done to the song that is on must not be done to the next one, or the other way round, in
+    /// the moment when both are in the speakers' queue. This makes it be the next one.
+    fn settle(&mut self) {
+        if let On::Song(player) = &mut self.on {
+            player.settle();
+        }
+        self.follow_join();
+    }
+
+    /// Finds the songs' lengths, bit by bit. The ones on screen go first.
+    pub fn measure(&mut self, on_screen: &[usize]) {
+        self.lengths.pump(&mut self.songs, on_screen);
+    }
+
+    /// Finds the songs' titles, bit by bit. The ones on screen go first.
+    pub fn find_titles(&mut self, on_screen: &[usize]) {
+        self.named += self.titles.pump(&mut self.songs, on_screen);
+    }
+
+    /// Whether every song's tag has been looked at.
+    pub fn titles_found(&self) -> bool {
+        self.titles.finished(&self.songs)
+    }
+
+    /// This number changes when a song gets its title.
+    pub fn named(&self) -> usize {
+        self.named
+    }
+
+    /// The length of all the songs together, once each has been measured.
+    pub fn total(&self) -> Option<f64> {
+        if !self.lengths.finished(&self.songs) {
+            return None;
+        }
+        let mut total = 0.0;
+        for song in self.songs.list() {
+            total += song.length.unwrap_or(0.0);
+        }
+        Some(total)
+    }
+
+    fn go_on(&mut self) {
+        if self.order.next(&self.songs, &mut self.random) {
+            self.start(Reached::Forward);
+        }
+    }
+
+    fn go_back(&mut self) {
+        if self.order.previous(&self.songs) {
+            self.start(Reached::Backward);
+        }
+    }
+
+    fn start(&mut self, reached: Reached) {
+        self.forget_taken_out();
+        // This lets go of the speakers, which the new song needs.
+        self.on = On::Wanted;
+        self.reached = reached;
+        self.ended = false;
+        if let Some(song) = self.current_song() {
+            song.damaged = false;
+        }
+    }
+
+    fn fail(&mut self, problem: Problem) {
+        let skip = matches!(problem, Problem::Song(_));
+        self.on = On::Failed(problem);
+        if self.taken_out.is_some() {
+            // It is in no list to be marked in, or to come again. If nothing follows it, what went wrong stays on screen:
+            // else it would just fall silent.
+            if skip {
+                self.go_on();
+            }
+            self.forget_taken_out();
+            return;
+        }
+        if skip {
+            if let Some(song) = self.current_song() {
+                song.damaged = true;
+            }
+            if self.one_more_failure() {
+                match self.reached {
+                    Reached::Chosen => {}
+                    Reached::Forward => self.go_on(),
+                    Reached::Backward => self.go_back(),
+                }
+            }
+        }
+    }
+
+    /// Says whether it makes sense to try another song. Without this, repeating a list in which
+    /// nothing plays would go round for ever.
+    fn one_more_failure(&mut self) -> bool {
+        self.failures += 1;
+        self.failures < self.songs.len()
+    }
+}

@@ -1,0 +1,252 @@
+//! What is in a folder of music: its songs and the folders in it, in the order a person expects.
+
+use std::cmp::Ordering;
+use std::fs::{File, FileType};
+use std::path::{PathBuf, RefPath};
+use std::time::{Duration, Instant};
+
+use crate::problem::Problem;
+
+/// More than this in one folder is left out, so that no folder can make the program slow or huge.
+const MOST_SONGS: usize = 5000;
+const MOST_FOLDERS: usize = 1000;
+const MOST_LOOKED_AT: usize = 20000;
+const LONGEST_NAME: usize = 200;
+/// The same for a folder with everything in the folders inside it.
+const DEEPEST: usize = 8;
+const MOST_LOOKED_AT_INSIDE: usize = 50000;
+const LONGEST_LOOK: Duration = Duration::from_secs(2);
+
+#[derive(Clone)]
+pub struct Item {
+    pub path: PathBuf,
+    pub name: String,
+    /// For a song from a folder inside the one that was opened: that folder. Otherwise empty.
+    pub within: String,
+}
+
+pub struct Folder {
+    pub path: PathBuf,
+    pub name: String,
+    pub songs: Vec<Item>,
+    pub folders: Vec<Item>,
+    /// False if there were too many songs to list, or too many folders.
+    all_songs: bool,
+    all_folders: bool,
+    looked_at: usize,
+}
+
+/// Songs to play. `all` is false if there were more than could be listed.
+pub struct Found { pub songs: Vec<Item>, pub all: bool }
+
+/// A file's own name can hold anything. This is a version of it that is safe to show.
+pub fn shown(name: &str) -> String {
+    let mut clean = String::new();
+    let mut count = 0;
+    for letter in name.chars() {
+        if count == LONGEST_NAME {
+            break;
+        }
+        clean.push(if letter.is_control() { ' ' } else { letter });
+        count += 1;
+    }
+    clean
+}
+
+/// The name to show for a song: its file's name without the ending.
+pub fn song_name(path: RefPath<'_>) -> String {
+    match path.file_stem() {
+        Some(name) => shown(&name.to_string_lossy()),
+        None => String::new(),
+    }
+}
+
+impl Folder {
+    pub fn read(path: RefPath<'_>) -> Result<Folder, String> {
+        let entries = match std::fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(_) => return Err(String::from("Can't open this folder")),
+        };
+        let name = match path.file_name() {
+            Some(name) => shown(&name.to_string_lossy()),
+            None => shown(&path.to_string_lossy()),
+        };
+        let mut found = Folder {
+            path: path.to_path_buf(),
+            name,
+            songs: Vec::new(),
+            folders: Vec::new(),
+            all_songs: true,
+            all_folders: true,
+            looked_at: 0,
+        };
+        for entry in entries {
+            found.looked_at += 1;
+            if found.looked_at > MOST_LOOKED_AT {
+                found.all_songs = false;
+                found.all_folders = false;
+                break;
+            }
+            // Something that can't be read is left out. The rest of the folder is still fine.
+            if let Ok(entry) = entry {
+                if let Ok(kind) = entry.file_type() {
+                    found.add(entry.path(), kind);
+                }
+            }
+        }
+        found.songs.sort_unstable_by(|a, b| natural(a, b));
+        found.folders.sort_unstable_by(|a, b| natural(a, b));
+        Ok(found)
+    }
+
+    /// Only the songs in the folder itself.
+    pub fn own_songs(&self) -> Found {
+        Found { songs: self.songs.clone(), all: self.all_songs }
+    }
+
+    /// Links are left out: one could lead anywhere, even back to a folder that it is in.
+    fn add(&mut self, path: PathBuf, kind: FileType) {
+        let file_name = match path.as_path().file_name() {
+            Some(name) => name.to_string_lossy().into_owned(),
+            None => return,
+        };
+        if file_name.starts_with(".") {
+            return;
+        }
+        let is_song = match path.as_path().extension() {
+            Some(ending) => ending.eq_ignore_ascii_case("mp3"),
+            None => false,
+        };
+        if is_song && kind.is_file() {
+            if self.songs.len() == MOST_SONGS {
+                self.all_songs = false;
+                return;
+            }
+            let name = song_name(path.as_path());
+            self.songs.push(Item { path, name, within: String::new() });
+        } else if kind.is_dir() {
+            if self.folders.len() == MOST_FOLDERS {
+                self.all_folders = false;
+                return;
+            }
+            self.folders.push(Item { path, name: shown(&file_name), within: String::new() });
+        }
+    }
+}
+
+/// A folder's own songs first, and then each folder inside it, in the same way.
+pub fn everything(root: RefPath<'_>) -> Found {
+    let begun = Instant::now();
+    let mut found = Found { songs: Vec::new(), all: true };
+    let (mut looked_at, mut opened) = (0, 0);
+    // The folders still to do, the next one last: where it is, what to call it, and how deep it is.
+    let mut left = vec![(root.to_path_buf(), String::new(), 0)];
+    while let Some((path, within, depth)) = left.pop() {
+        if opened > MOST_FOLDERS || looked_at > MOST_LOOKED_AT_INSIDE || begun.elapsed() > LONGEST_LOOK {
+            found.all = false;
+            break;
+        }
+        opened += 1;
+        // A folder that can't be read is left out.
+        let folder = match Folder::read(path.as_path()) {
+            Ok(folder) => folder,
+            Err(_) => continue,
+        };
+        looked_at += folder.looked_at;
+        if !folder.all_songs || !folder.all_folders {
+            found.all = false;
+        }
+        for song in folder.songs {
+            if found.songs.len() == MOST_SONGS {
+                found.all = false;
+                return found;
+            }
+            found.songs.push(Item { within: within.clone(), ..song });
+        }
+        if depth == DEEPEST && !folder.folders.is_empty() {
+            found.all = false;
+            continue;
+        }
+        for inner in folder.folders.into_iter().rev() {
+            let name = if within.is_empty() { inner.name } else { shown(&format!("{} / {}", within, inner.name)) };
+            left.push((inner.path, name, depth + 1));
+        }
+    }
+    found
+}
+
+/// The files in a folder with one of these endings, in the same order as songs. Links are left out.
+pub fn files_ending(path: RefPath<'_>, endings: &[&str]) -> Vec<Item> {
+    let mut found = Vec::new();
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(_) => return found,
+    };
+    for entry in entries.take(MOST_LOOKED_AT) {
+        let (path, kind) = match entry {
+            Ok(entry) => (entry.path(), entry.file_type()),
+            Err(_) => continue,
+        };
+        let name = song_name(path.as_path());
+        let fits = match path.as_path().extension() {
+            Some(ending) => endings.iter().any(|one| ending.eq_ignore_ascii_case(one)),
+            None => false,
+        };
+        if fits && !name.starts_with(".") && kind.is_ok_and(|kind| kind.is_file()) && found.len() < MOST_SONGS {
+            found.push(Item { path, name, within: String::new() });
+        }
+    }
+    found.sort_unstable_by(|a, b| natural(a, b));
+    found
+}
+
+/// Opens an ordinary file. Opening a pipe or a device could wait forever.
+pub fn open_song(path: RefPath<'_>) -> Result<File, Problem> {
+    if !path.exists() {
+        return Err(Problem::song("There is no such file or folder"));
+    }
+    if !path.is_file() {
+        return Err(Problem::song("This is not a file"));
+    }
+    match File::open(path) {
+        Ok(file) => Ok(file),
+        Err(_) => Err(Problem::song("Can't open this file")),
+    }
+}
+
+/// "Track 2" comes before "Track 10", and capital letters don't matter.
+fn natural(a: &Item, b: &Item) -> Ordering {
+    let by_name = compare(a.name.as_bytes(), b.name.as_bytes());
+    if by_name == Ordering::Equal { a.path.as_path().as_os_str().as_bytes().cmp(b.path.as_path().as_os_str().as_bytes()) } else { by_name }
+}
+
+pub fn compare(a: &[u8], b: &[u8]) -> Ordering {
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        let order = if a[i].is_ascii_digit() && b[j].is_ascii_digit() {
+            let (x, y) = (number(a, &mut i), number(b, &mut j));
+            // Without its leading zeros, a longer number is a larger one.
+            if x.len() == y.len() { x.cmp(y) } else { x.len().cmp(&y.len()) }
+        } else {
+            i += 1;
+            j += 1;
+            a[i - 1].to_ascii_lowercase().cmp(&b[j - 1].to_ascii_lowercase())
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    (a.len() - i).cmp(&(b.len() - j))
+}
+
+/// The digits that start at `at`, without leading zeros. Moves `at` past them.
+fn number<'a>(text: &'a [u8], at: &mut usize) -> &'a [u8] {
+    while *at < text.len() && text[*at] == b'0' {
+        *at += 1;
+    }
+    let start = *at;
+    while *at < text.len() && text[*at].is_ascii_digit() {
+        *at += 1;
+    }
+    &text[start..*at]
+}

@@ -1,0 +1,34 @@
+//! The moving wave: the shape of the sound that is being heard.
+
+/// This part of a second goes from the left end to the right, which is one swing of a note of 50 hertz.
+const PART: u32 = 50;
+
+/// The wave as `count` points, from left to right. Each is how far it is from the top, from 0 to
+/// `steps` - 1. Sound goes from -1 to 1, and there has to be at least a PART of a second.
+pub fn points(sound: &[f64], rate: u32, count: usize, steps: i32) -> Vec<i32> {
+    let length = (rate / PART) as usize;
+    if length < count || sound.len() <= length {
+        return vec![middle(steps); count];
+    }
+    // It starts where the sound goes up through the middle, so that a steady note stands still.
+    let mut start = sound.len() - length;
+    while start > 0 && !(sound[start - 1] < 0.0 && sound[start] >= 0.0) {
+        start -= 1;
+    }
+    if start == 0 {
+        start = sound.len() - length;
+    }
+    let mut points = Vec::new();
+    for point in 0..count {
+        let part = &sound[start + point * length / count..start + (point + 1) * length / count];
+        let mean = part.iter().sum::<f64>() / part.len() as f64;
+        let place = ((1.0 - mean) / 2.0 * (steps - 1) as f64).round() as i32;
+        points.push(if place < 0 { 0 } else if place >= steps { steps - 1 } else { place });
+    }
+    points
+}
+
+/// Where silence is.
+pub fn middle(steps: i32) -> i32 {
+    steps / 2
+}

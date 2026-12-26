@@ -1,0 +1,353 @@
+//! What the decoder process sends, checked before anything uses it. A damaged or hostile song may
+//! have taken the process over, so these bytes could be anything.
+
+use std::fs::File;
+use std::time::{Duration, Instant};
+
+use crate::folder::shown;
+use crate::message::Message;
+use crate::problem::Problem;
+use crate::process::{Got, Job, Process};
+
+const RATES: [u32; 9] = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000];
+/// The decoder notes the file position of every 32nd MP3 frame.
+const STEP: u64 = 32;
+/// Sound frames in an MP3 frame, for each kind of MPEG sound.
+const FRAME_SIZES: [u32; 3] = [384, 576, 1152];
+/// No MP3 frame is smaller than this many bytes.
+const SMALLEST_FRAME: u64 = 24;
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Format { pub rate: u32, pub channels: u32 }
+
+impl Format {
+    pub fn bytes_per_frame(&self) -> usize
+        ensures { result ≡ self.now.channels * 2 }
+    {
+        self.channels as usize * 2
+    }
+}
+
+fn odd() -> Problem {
+    Problem::song("The decoder sent something odd")
+}
+
+/// The sound and the index both start with the same four 32-bit numbers.
+const HEADER_BYTES: usize = 16;
+/// How many frames later than it should any decoder of MP3s gives the sound.
+const DECODER_DELAY: u64 = 529;
+
+#[derive(Clone, Copy)]
+struct Header {
+    format: Format,
+    /// Sound frames in one MP3 frame.
+    frame: u64,
+    /// How much silence the encoder added before and after the song, if it says so.
+    added: Option<(u64, u64)>,
+}
+
+impl Header {
+    /// None if any of it is odd.
+    fn read(bytes: &[u8; HEADER_BYTES]) -> Option<Header> {
+        let number = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+        let (rate, channels, frame, trim) = (number(0), number(4), number(8), number(12));
+        if !RATES.contains(&rate) || (channels != 1 && channels != 2) || !FRAME_SIZES.contains(&frame) {
+            return None;
+        }
+        // These two can only be up to 4095.
+        let added = if trim >> 31 == 1 { Some((((trim >> 12) & 0xFFF) as u64, (trim & 0xFFF) as u64)) } else { None };
+        Some(Header { format: Format { rate, channels }, frame: frame as u64, added })
+    }
+
+    /// The first sound frame of the song itself.
+    fn first(&self) -> u64 {
+        self.added.map_or(0, |(before, _)| before + DECODER_DELAY)
+    }
+}
+
+pub enum Output {
+    /// The first thing that a playable song gives, with how many frames of silence come before it.
+    Format(Format, u64),
+    /// This many bytes of sound are now in the buffer.
+    Sound(usize),
+    /// Nothing is ready yet.
+    Nothing,
+    /// The whole song has been read.
+    Finished,
+    Failed(Problem),
+}
+
+/// A song being turned into sound.
+pub struct Decoder {
+    process: Process,
+    header: [u8; HEADER_BYTES],
+    header_have: usize,
+}
+
+impl Decoder {
+    /// Starts from the file's current position.
+    pub fn start(song: &File) -> Result<Decoder, Problem> {
+        Ok(Decoder { process: Process::start(Job::Sound, song)?, header: [0; HEADER_BYTES], header_have: 0 })
+    }
+
+    /// Takes what is ready, and never waits for more.
+    pub fn read(&mut self, buffer: &mut [u8]) -> Output {
+        let have = self.header_have;
+        let started = have == HEADER_BYTES;
+        let got = if started { self.process.read(buffer) } else { self.process.read(&mut self.header[have..]) };
+        match got {
+            Got::Bytes(count) if started => Output::Sound(count),
+            Got::Bytes(count) => {
+                self.header_have += count;
+                if self.header_have < HEADER_BYTES {
+                    return Output::Nothing;
+                }
+                match Header::read(&self.header) {
+                    Some(header) => Output::Format(header.format, header.first()),
+                    None => Output::Failed(odd()),
+                }
+            }
+            Got::Nothing => Output::Nothing,
+            Got::Finished if !started => Output::Failed(odd()),
+            Got::Finished => Output::Finished,
+            // Once it has sent something, it was set up fine, and only the song can be to blame.
+            Got::Failed(problem) if have > 0 => Output::Failed(Problem::song(problem.words())),
+            Got::Failed(problem) => Output::Failed(problem),
+        }
+    }
+}
+
+/// Where each moment of a song is in its file, and how long the song is. It fills in while the song
+/// already plays, which takes a moment for most songs and a few seconds for very long ones.
+pub struct Index {
+    /// None once it is done, or no longer wanted.
+    process: Option<Process>,
+    started: Instant,
+    file_size: u64,
+    /// The first bytes, until they are all there, and then what they say.
+    start: [u8; HEADER_BYTES],
+    start_have: usize,
+    header: Option<Header>,
+    positions: Vec<u64>,
+    /// Bytes of a number that hasn't fully arrived.
+    part: [u8; 8],
+    part_have: usize,
+    total: Option<u64>,
+}
+
+/// A song that takes longer than this to read through gets no length.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+impl Index {
+    /// This needs its own opened file, as it reads through it.
+    pub fn start(song: &File) -> Result<Index, Problem> {
+        let file_size = match song.metadata() {
+            Ok(about) => about.len(),
+            Err(_) => return Err(Problem::song("Can't read this file")),
+        };
+        Ok(Index {
+            process: Some(Process::start(Job::Index, song)?),
+            started: Instant::now(),
+            file_size,
+            start: [0; HEADER_BYTES],
+            start_have: 0,
+            header: None,
+            positions: Vec::new(),
+            part: [0; 8],
+            part_have: 0,
+            total: None,
+        })
+    }
+
+    /// Takes in what is ready. If anything is wrong, the song just has no length and no seeking.
+    pub fn pump(&mut self) {
+        if self.started.elapsed() > PATIENCE {
+            self.stop();
+        }
+        let mut buffer = [0u8; 4096];
+        while let Some(process) = &mut self.process {
+            match process.read(&mut buffer) {
+                Got::Nothing => return,
+                Got::Bytes(count) => {
+                    for i in 0..count {
+                        self.take_byte(buffer[i]);
+                    }
+                }
+                Got::Finished => {
+                    self.process = None;
+                    self.finish();
+                }
+                Got::Failed(_) => self.stop(),
+            }
+        }
+    }
+
+    /// Ends the process, if it is still running. A hostile file could keep it busy for a long time.
+    pub fn stop(&mut self) {
+        self.process = None;
+    }
+
+    fn take_byte(&mut self, byte: u8) {
+        if self.start_have < HEADER_BYTES {
+            self.start[self.start_have] = byte;
+            self.start_have += 1;
+            if self.start_have == HEADER_BYTES {
+                self.header = Header::read(&self.start);
+                if self.header.is_none() {
+                    self.stop();
+                }
+            }
+            return;
+        }
+        self.part[self.part_have] = byte;
+        self.part_have += 1;
+        if self.part_have == 8 {
+            self.part_have = 0;
+            self.take(u64::from_le_bytes(self.part));
+        }
+    }
+
+    /// One of the 8-byte numbers after the header: the positions, and last the song's length.
+    fn take(&mut self, number: u64) {
+        if self.positions.len() as u64 > self.file_size / SMALLEST_FRAME / STEP + 2 {
+            // The file has no room for this many, so without this check the list could grow forever.
+            self.stop();
+        } else {
+            self.positions.push(number);
+        }
+    }
+
+    fn step(&self) -> u64 {
+        self.header.map_or(1, |header| header.frame) * STEP
+    }
+
+    /// Checks the whole index, and only then sets the length that makes it usable.
+    fn finish(&mut self) {
+        if self.header.is_none() {
+            return;
+        }
+        let total = match self.positions.pop() {
+            Some(total) => total,
+            None => return,
+        };
+        let steps = self.positions.len() as u64;
+        if steps == 0 || total > steps * self.step() || total <= (steps - 1) * self.step() {
+            return;
+        }
+        let mut before = None;
+        for position in &self.positions {
+            if *position >= self.file_size || before.is_some_and(|b: u64| b >= *position) {
+                return;
+            }
+            before = Some(*position);
+        }
+        self.total = Some(total);
+    }
+
+    pub fn working(&self) -> bool {
+        self.process.is_some()
+    }
+
+    /// None until the first numbers arrive.
+    pub fn format(&self) -> Option<Format> {
+        self.header.map(|header| header.format)
+    }
+
+    /// 0 until then.
+    pub fn rate(&self) -> u32 {
+        self.format().map_or(0, |format| format.rate)
+    }
+
+    /// The first sound frame of the song itself. Before it is silence that the encoder added.
+    pub fn first(&self) -> u64 {
+        self.header.map_or(0, |header| header.first())
+    }
+
+    /// The first sound frame after the song, once that is known.
+    pub fn end(&self) -> Option<u64> {
+        let total = self.total?;
+        let after = self.header?.added.map_or(0, |(_, after)| after.saturating_sub(DECODER_DELAY));
+        // If that leaves nothing, the song says something impossible, and all of it counts.
+        let end = total.saturating_sub(after);
+        Some(if end > self.first() { end } else { total })
+    }
+
+    /// How many thousands of bits a second of the song takes, once that is known.
+    pub fn kilobits(&self) -> Option<u32> {
+        let _ = self.total?;
+        let steps = self.positions.len() as u64 - 1;
+        if steps == 0 {
+            return None;
+        }
+        // These come in order, and are less than the file's size.
+        let bits = (self.positions[steps as usize] - self.positions[0]) as f64 * 8.0;
+        let seconds = (steps * self.step()) as f64 / self.rate() as f64;
+        Some((bits / seconds / 1000.0 + 0.5) as u32)
+    }
+
+    /// How long the song is, once that is known.
+    pub fn seconds(&self) -> Option<f64> {
+        Some(self.end()?.saturating_sub(self.first()) as f64 / self.rate() as f64)
+    }
+
+    /// A noted place a little before this sound frame, for a decoder to start from: its own sound
+    /// frame and file position. It is never the nearest one, as a decoder needs some of the song
+    /// before its sound is right. So up to two steps of sound have to be thrown away.
+    pub fn find(&self, frame: u64) -> Option<(u64, u64)> {
+        let _ = self.total?;
+        let last = self.positions.len() as u64 - 1;
+        let wanted = frame / self.step();
+        let at = if wanted < last { wanted } else { last }.saturating_sub(1);
+        Some((at * self.step(), self.positions[at as usize]))
+    }
+}
+
+/// What a song's tag calls it.
+pub struct Names {
+    pub title: String,
+    /// Empty if the tag doesn't say.
+    pub artist: String,
+}
+
+/// The title and the artist arrive as this many bytes each: UTF-8, and then zeros.
+const NAME_SIZE: usize = 256;
+const INVISIBLE: [char; 7] = ['\u{AD}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{FEFF}'];
+/// A tag that takes longer than this to read counts as none.
+const TAG_PATIENCE: Duration = Duration::from_secs(2);
+
+/// Looks for a tag that starts at the file's current position.
+pub fn read_tags(song: &File) -> Result<Message, Problem> {
+    Message::start(Job::Tags, song, NAME_SIZE * 2, TAG_PATIENCE)
+}
+
+/// The same for all that song info shows.
+pub fn read_info(song: &File) -> Result<Message, Problem> {
+    Message::start(Job::Info, song, NAME_SIZE * 4, TAG_PATIENCE)
+}
+
+/// What the message from `read_tags` says. None if there is no title.
+pub fn names(bytes: &[u8]) -> Option<Names> {
+    let mut fields = fields(bytes).into_iter();
+    let title = fields.next()?;
+    if title.is_empty() { None } else { Some(Names { title, artist: fields.next()? }) }
+}
+
+/// Each field of a message from `read_tags` or `read_info`: title, artist, album and year. What the
+/// tag doesn't say is empty.
+pub fn fields(bytes: &[u8]) -> Vec<String> {
+    bytes.chunks(NAME_SIZE).map(|field| name(field).unwrap_or_default()).collect()
+}
+
+/// None if this isn't text.
+fn name(bytes: &[u8]) -> Option<String> {
+    let mut end = 0;
+    while end < bytes.len() && bytes[end] != 0 {
+        end += 1;
+    }
+    match str::from_utf8(&bytes[..end]) {
+        // A name that nobody could see would hide the file's name.
+        Ok(text) if text.chars().all(|letter| letter.is_whitespace() || INVISIBLE.contains(&letter)) => Some(String::new()),
+        Ok(text) => Some(String::from(shown(text).trim())),
+        Err(_) => None,
+    }
+}

@@ -1,0 +1,194 @@
+//! A Winamp skin, as the locked-down helper sends it. A skin made to do harm may have taken the helper
+//! over, so what it sends could be anything. Every byte is a fine color, and nothing else that it sends
+//! is ever used as a place or a size, only compared.
+
+use std::fs::File;
+use std::time::Duration;
+
+use crate::message::Message;
+use crate::problem::Problem;
+use crate::process::Job;
+use crate::sdl::{Color, Rect};
+
+/// The sheet holds all of a skin's pictures, each at its own place.
+pub const SHEET_WIDTH: i32 = 640;
+pub const SHEET_HEIGHT: i32 = 512;
+const SHEET_BYTES: usize = SHEET_WIDTH as usize * SHEET_HEIGHT as usize * 3;
+
+/// The pictures, in the same order and places as in decoder/skin.c.
+const PICTURES: [Rect; 12] = [
+    TITLE_BAR, MAIN, LIST, SEEK, LETTERS, DIGITS, STATE, CHANNELS, KEYS, VOLUME, BALANCE, SWITCHES,
+];
+pub const TITLE_BAR: Rect = Rect { x: 0, y: 0, w: 344, h: 87 };
+pub const MAIN: Rect = Rect { x: 0, y: 87, w: 275, h: 116 };
+pub const LIST: Rect = Rect { x: 0, y: 203, w: 280, h: 186 };
+pub const SEEK: Rect = Rect { x: 0, y: 389, w: 307, h: 10 };
+pub const LETTERS: Rect = Rect { x: 0, y: 399, w: 155, h: 74 };
+pub const DIGITS: Rect = Rect { x: 160, y: 399, w: 108, h: 13 };
+pub const STATE: Rect = Rect { x: 160, y: 412, w: 48, h: 9 };
+pub const CHANNELS: Rect = Rect { x: 160, y: 421, w: 56, h: 24 };
+pub const KEYS: Rect = Rect { x: 160, y: 445, w: 136, h: 36 };
+pub const VOLUME: Rect = Rect { x: 344, y: 0, w: 68, h: 433 };
+pub const BALANCE: Rect = Rect { x: 412, y: 0, w: 68, h: 433 };
+pub const SWITCHES: Rect = Rect { x: 480, y: 0, w: 92, h: 85 };
+/// The places in `PICTURES` of the ones that need a closer look.
+const DIGITS_AT: usize = 5;
+const SEEK_AT: usize = 3;
+const VOLUME_AT: usize = 9;
+const BALANCE_AT: usize = 10;
+/// A picture that is smaller than this has no knob in it.
+const SEEK_WITH_KNOB: (i32, i32) = (277, 10);
+const SLIDER_WITH_KNOB: (i32, i32) = (29, 433);
+
+const LIST_COLORS: usize = 4;
+pub const SPECTRUM_COLORS: usize = 24;
+
+// The message: a mark, the pictures' sizes, whether the digits are the newer kind, the colors, the sheet.
+const MARK: [u8; 4] = [b'R', b'S', b'K', b'1'];
+const SIZES_AT: usize = 4;
+const NEW_DIGITS_AT: usize = SIZES_AT + PICTURES.len() * 4;
+const COLORS_AT: usize = NEW_DIGITS_AT + 4;
+const SHEET_AT: usize = COLORS_AT + (LIST_COLORS + SPECTRUM_COLORS) * 4;
+const MESSAGE_BYTES: usize = SHEET_AT + SHEET_BYTES;
+
+/// A skin that takes longer than this to read can't be used.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// One skin's own pictures and colors. Some may be missing.
+pub struct Sheet { message: Vec<u8> }
+
+impl Sheet {
+    /// None if this isn't a proper message.
+    fn check(message: Vec<u8>) -> Option<Sheet> {
+        if message.len() != MESSAGE_BYTES || message[..4] != MARK || message[NEW_DIGITS_AT] > 1 {
+            return None;
+        }
+        let sheet = Sheet { message };
+        for which in 0..PICTURES.len() {
+            let (w, h) = sheet.size(which);
+            if w > PICTURES[which].w || h > PICTURES[which].h {
+                return None;
+            }
+        }
+        Some(sheet)
+    }
+
+    /// How much of its place this picture fills. 0 if it is missing.
+    fn size(&self, which: usize) -> (i32, i32) {
+        let at = SIZES_AT + which * 4;
+        let two = |at: usize| self.message[at] as i32 + self.message[at + 1] as i32 * 256;
+        (two(at), two(at + 2))
+    }
+
+    fn color(&self, which: usize) -> Option<Color> {
+        let at = COLORS_AT + which * 4;
+        if self.message[at] == 0 {
+            return None;
+        }
+        Some(Color { r: self.message[at + 1], g: self.message[at + 2], b: self.message[at + 3], a: 255 })
+    }
+}
+
+/// Starts reading a skin. `sheet` takes the message.
+pub fn read_skin(file: &File) -> Result<Message, Problem> {
+    Message::start(Job::Skin, file, MESSAGE_BYTES, PATIENCE)
+}
+
+pub fn sheet(answer: Result<Vec<u8>, Problem>) -> Result<Sheet, Problem> {
+    let bad = Problem::song("This is not a skin that can be used");
+    match answer {
+        Ok(message) => Sheet::check(message).ok_or(bad),
+        Err(Problem::Computer(words)) => Err(Problem::Computer(words)),
+        Err(Problem::Song(_)) => Err(bad),
+    }
+}
+
+/// Everything that the window needs to look like a skin.
+pub struct Skin {
+    /// The sheet, 4 bytes a pixel: red, green, blue, and how solid it is.
+    pub pixels: Vec<u8>,
+    pub text: Color,
+    pub current: Color,
+    pub background: Color,
+    pub chosen: Color,
+    pub spectrum: [Color; SPECTRUM_COLORS],
+    /// Whether the digits come with a minus sign of their own size. Older ones only have a dash.
+    pub new_digits: bool,
+    /// Some skins leave knobs out, on purpose.
+    pub seek_knob: bool,
+    pub volume_knob: bool,
+    pub balance_knob: bool,
+    /// The color of the skin's letters, for writing with others beside them.
+    pub letters: Color,
+}
+
+impl Skin {
+    /// Lays a skin's pictures over the plain ones, which show where it has none.
+    pub fn over(plain: &Sheet, own: &Sheet) -> Skin {
+        let mut pixels = vec![255u8; SHEET_BYTES / 3 * 4];
+        for sheet in [plain, own] {
+            for which in 0..PICTURES.len() {
+                let place = PICTURES[which];
+                let (w, h) = sheet.size(which);
+                for y in 0..h {
+                    let from = ((place.y + y) * SHEET_WIDTH + place.x) as usize;
+                    for i in from..from + w as usize {
+                        for part in 0..3 {
+                            pixels[i * 4 + part] = sheet.message[SHEET_AT + i * 3 + part];
+                        }
+                    }
+                }
+            }
+        }
+        let color = |which: usize| match own.color(which) {
+            Some(color) => color,
+            None => plain.color(which).unwrap_or(Color { r: 0, g: 0, b: 0, a: 255 }),
+        };
+        let mut spectrum = [color(LIST_COLORS); SPECTRUM_COLORS];
+        for i in 0..SPECTRUM_COLORS {
+            spectrum[i] = color(LIST_COLORS + i);
+        }
+        // A picture that is missing altogether comes from the plain skin, with its knob.
+        let has_knob = |which: usize, needed: (i32, i32)| {
+            let (w, h) = own.size(which);
+            w == 0 || (w >= needed.0 && h >= needed.1)
+        };
+        let letters = letter_color(&pixels);
+        let digits = if own.size(DIGITS_AT).0 > 0 { own } else { plain };
+        Skin {
+            pixels,
+            text: color(0),
+            current: color(1),
+            background: color(2),
+            chosen: color(3),
+            spectrum,
+            new_digits: digits.message[NEW_DIGITS_AT] == 1,
+            seek_knob: has_knob(SEEK_AT, SEEK_WITH_KNOB),
+            volume_knob: has_knob(VOLUME_AT, SLIDER_WITH_KNOB),
+            balance_knob: has_knob(BALANCE_AT, SLIDER_WITH_KNOB),
+            letters,
+        }
+    }
+}
+
+/// The color that differs most from what is behind the letters. The space shows what that is.
+fn letter_color(pixels: &[u8]) -> Color {
+    let pixel = |x: i32, y: i32| {
+        let at = ((LETTERS.y + y) * SHEET_WIDTH + LETTERS.x + x) as usize * 4;
+        Color { r: pixels[at], g: pixels[at + 1], b: pixels[at + 2], a: 255 }
+    };
+    let apart = |a: u8, b: u8| (a as i32 - b as i32) * (a as i32 - b as i32);
+    let behind = pixel(LETTERS.w - 3, 2);
+    let (mut best, mut most) = (behind, 0);
+    // The first two rows of letters, which every skin has.
+    for y in 0..12 {
+        for x in 0..LETTERS.w {
+            let color = pixel(x, y);
+            let distance = apart(color.r, behind.r) + apart(color.g, behind.g) + apart(color.b, behind.b);
+            if distance > most {
+                (best, most) = (color, distance);
+            }
+        }
+    }
+    best
+}

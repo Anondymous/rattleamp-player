@@ -1,0 +1,159 @@
+//! Where the mouse can reach things in the window, and how much fits in it. Rattleamp's own look has
+//! one of these (in look.rt), and a skin another (in classic.rt).
+
+use crate::controls::Key;
+use crate::menu::Stack;
+use crate::sdl::Rect;
+
+/// The list is always under the player here, also while it has a window of its own. That window then shows
+/// this from the list's top on.
+pub struct Layout {
+    /// The two parts. The list's is empty while it is closed.
+    pub player: Rect,
+    pub list: Rect,
+    /// Dragging this moves the player's window.
+    pub title_bar: Rect,
+    /// Dragging these pulls the list off, or moves its window.
+    pub handles: Vec<Rect>,
+    /// Dragging this makes the list larger, by steps of so many pixels.
+    pub grip: Rect,
+    pub step: (i32, i32),
+    pub stacks: Stacks,
+    /// A key can be in more than one place.
+    pub keys: Vec<(Key, Rect)>,
+    /// A click here switches between the time that has passed and the time that is left.
+    pub clock: Rect,
+    pub seek: Slider,
+    pub volume: Slider,
+    pub balance: Slider,
+    /// The first row of the list. The others are right under it.
+    pub row: Rect,
+    pub rows: usize,
+    /// From here to the right, a click on a row for playing a folder adds its songs instead.
+    pub add_from: i32,
+    pub scroll: Option<ScrollBar>,
+    /// How many bars the spectrum has, and how many blocks high they can get.
+    pub bars: usize,
+    pub blocks: i32,
+    /// Where the spectrum is. A click here switches to the wave.
+    pub picture: Rect,
+    /// How many points the wave has, and how many different heights they can have.
+    pub wave: usize,
+    pub wave_steps: i32,
+}
+
+/// The stacks of keys that open above the keys under the list.
+#[derive(Clone, Copy)]
+pub struct Stacks {
+    /// How much higher than its key the lowest item is, and each item than the one under it.
+    pub first: i32,
+    pub every: i32,
+    /// How high an item is.
+    pub height: i32,
+    /// The list that opens beside an item: how far from it, how wide, and how high a row is.
+    pub fly_apart: i32,
+    pub fly_width: i32,
+    pub fly_row: i32,
+}
+
+/// Something to drag to the left or right.
+#[derive(Clone, Copy)]
+pub struct Slider {
+    /// Clicks count in all of this.
+    pub area: Rect,
+    /// From where the lowest value is to where the highest is.
+    pub from: i32,
+    pub to: i32,
+    /// How many different places it can show, apart from the lowest.
+    pub steps: i32,
+}
+
+impl Slider {
+    /// For a look without it. Nothing is ever inside.
+    pub const fn none() -> Slider {
+        Slider { area: Rect { x: 0, y: 0, w: 0, h: 0 }, from: 0, to: 0, steps: 1 }
+    }
+
+    /// How far along x is, from 0 to 1.
+    pub fn along(&self, x: i32) -> f64 {
+        part(x - self.from, self.to - self.from)
+    }
+
+    /// The last step that this part, which is from 0 to 1, has reached.
+    pub fn step(&self, part: f64) -> i32 {
+        (self.steps as f64 * part) as i32
+    }
+
+    /// The step that is nearest to it.
+    pub fn nearest(&self, part: f64) -> i32 {
+        (self.steps as f64 * part + 0.5) as i32
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ScrollBar { pub area: Rect, pub knob: i32, pub steps: i32 }
+
+impl ScrollBar {
+    /// How far down y is, from 0 to 1. The middle of the knob goes there.
+    pub fn along(&self, y: i32) -> f64 {
+        part(y - self.area.y - self.knob / 2, self.area.h - self.knob)
+    }
+}
+
+fn part(value: i32, whole: i32) -> f64 {
+    if value <= 0 || whole <= 0 { 0.0 } else if value >= whole { 1.0 } else { value as f64 / whole as f64 }
+}
+
+pub const NOWHERE: Rect = Rect { x: 0, y: 0, w: 0, h: 0 };
+
+impl Layout {
+    /// How large the player's window is. `apart` says whether the list has one of its own.
+    pub fn window(&self, apart: bool) -> (i32, i32) {
+        (self.player.w, if apart { self.player.h } else { self.player.h + self.list.h })
+    }
+
+    pub fn key_at(&self, x: i32, y: i32) -> Option<(Key, Rect)> {
+        for (key, area) in &self.keys {
+            if area.contains(x, y) {
+                return Some((*key, *area));
+            }
+        }
+        None
+    }
+
+    /// Where the items of a stack are, in the order of `Stack::items`. They are as wide as the key that opens it.
+    pub fn stack_items(&self, stack: Stack) -> Vec<Rect> {
+        let key = match self.keys.iter().find(|(key, _)| *key == Key::Stack(stack)) {
+            Some((_, area)) => *area,
+            None => return Vec::new(),
+        };
+        let count = stack.items().len() as i32;
+        let above = |item: i32| self.stacks.first + (count - 1 - item) * self.stacks.every;
+        (0..count).map(|item| Rect { y: key.y - above(item), h: self.stacks.height, ..key }).collect()
+    }
+
+    /// Where the rows of the list beside an item are. It ends level with the item, unless it has to be lower to
+    /// begin within the playlist.
+    pub fn fly_rows(&self, stack: Stack, item: usize) -> Vec<Rect> {
+        let beside = match self.stack_items(stack).get(item) {
+            Some(area) => *area,
+            None => return Vec::new(),
+        };
+        let Stacks { fly_apart, fly_width, fly_row, .. } = self.stacks;
+        let count = stack.flyout(item).len() as i32;
+        let level = beside.y + beside.h - count * fly_row;
+        let top = if level < self.list.y { self.list.y } else { level };
+        (0..count).map(|row| Rect { x: beside.x + beside.w + fly_apart, y: top + row * fly_row, w: fly_width, h: fly_row }).collect()
+    }
+
+    /// The row of the list at this place.
+    pub fn row_at(&self, x: i32, y: i32) -> Option<usize> {
+        row_at(self.row, self.rows, x, y)
+    }
+}
+
+/// Which of so many rows, from this first one down, is at this place.
+pub fn row_at(first: Rect, rows: usize, x: i32, y: i32) -> Option<usize> {
+    let all = Rect { h: first.h * rows as i32, ..first };
+    if all.contains(x, y) { Some(((y - first.y) / first.h) as usize) } else { None }
+}

@@ -1,0 +1,167 @@
+//! Playlist files (.m3u and .m3u8), which are only read or written when asked to. One could come from
+//! anywhere, so what it names can only be ordinary MP3s, and those go to the locked-down helper.
+
+use std::fs::{File, create_dir, remove_file, rename, symlink_metadata};
+use std::io::{Read, Write};
+use std::path::{PathBuf, RefPath};
+use std::time::{Duration, Instant};
+
+use crate::folder::{Found, Item, files_ending, open_song, song_name};
+use crate::scene::count_of;
+use crate::songs::{MOST_SONGS, Songs};
+
+pub const ENDINGS: [&str; 2] = ["m3u", "m3u8"];
+/// A playlist that is larger than this is neither read nor written. A full list of songs fits.
+const MOST_BYTES: usize = 8 * 1024 * 1024;
+/// Looking for its songs stops after this, as the sound has to go on.
+const LONGEST_LOOK: Duration = Duration::from_secs(1);
+
+pub struct Lists {
+    folder: PathBuf,
+    files: Vec<Item>,
+}
+
+/// The songs that a playlist names, and how many of its songs are not there.
+pub struct Opened { pub found: Found, pub missing: usize }
+
+impl Opened {
+    /// What to say about it, if anything.
+    pub fn note(&self) -> String {
+        let here = self.found.songs.len();
+        match (here, self.missing) {
+            // It was not looked through to the end. The list itself says that it has only the first ones.
+            _ if !self.found.all => String::from(if here == 0 { "Can't find its songs" } else { "" }),
+            (0, 0) => String::from("It has no songs"),
+            (0, _) => String::from("None of its songs are here"),
+            (_, 0) => String::new(),
+            (_, missing) => format!("{} of {} are here", here, count_of(here + missing)),
+        }
+    }
+}
+
+pub enum Saved {
+    /// With how many songs could not be written.
+    Done(usize),
+    /// There is one with this name already.
+    Exists,
+    Failed(&'static str),
+}
+
+impl Lists {
+    pub fn new(folder: PathBuf) -> Lists {
+        Lists { folder, files: Vec::new() }
+    }
+
+    /// Looks again at which playlists there are.
+    pub fn refresh(&mut self) {
+        self.files = files_ending(self.folder.as_path(), &ENDINGS);
+    }
+
+    pub fn files(&self) -> &[Item] {
+        &self.files
+    }
+
+    /// Writes the songs to a playlist with this name. Only replaces one if told to.
+    pub fn save(&self, name: &str, songs: &Songs, replace: bool) -> Saved {
+        let name = name.trim();
+        if name.is_empty() || name.starts_with('.') || name.contains('/') {
+            return Saved::Failed("That can't be a name");
+        }
+        // It may be there already.
+        let _ = create_dir(self.folder.as_path());
+        let path = self.folder.as_path().join(format!("{}.m3u8", name));
+        // This looks at a link itself, not at what it leads to.
+        if let Ok(about) = symlink_metadata(path.as_path()) {
+            if !about.is_file() {
+                return Saved::Failed("Something else has that name");
+            }
+            if !replace {
+                return Saved::Exists;
+            }
+        }
+        let (text, left_out) = written(songs);
+        if text.len() > MOST_BYTES {
+            return Saved::Failed("That is too much for a playlist");
+        }
+        // The old one stays until the new one is complete.
+        let new = self.folder.as_path().join(format!("{}.m3u8.new", name));
+        let _ = remove_file(new.as_path());
+        let done = File::create_new(new.as_path()).and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        });
+        if done.is_ok() && rename(new.as_path(), path.as_path()).is_ok() {
+            return Saved::Done(left_out);
+        }
+        let _ = remove_file(new.as_path());
+        Saved::Failed("Can't write the playlist")
+    }
+}
+
+/// What a playlist with these songs says, and how many can't be in it.
+fn written(songs: &Songs) -> (String, usize) {
+    let mut text = String::from("#EXTM3U\n");
+    let mut left_out = 0;
+    for song in songs.list() {
+        match song.item.path.as_path().to_str() {
+            // What would be read as something else is left out.
+            Some(path) if path.starts_with('/') && entry(path) == Some(String::from(path)) => {
+                let length = song.length.map_or(-1, |seconds| seconds as i64);
+                text.push_str(&format!("#EXTINF:{},{}\n{}\n", length, song.name, path));
+            }
+            _ => left_out += 1,
+        }
+    }
+    (text, left_out)
+}
+
+/// The path of the song that a line names. None for anything else, such as a remark or a web address.
+fn entry(line: &str) -> Option<String> {
+    let line = line.trim();
+    if line.starts_with('#') || line.contains("://") || line.chars().any(|letter| letter.is_control()) {
+        return None;
+    }
+    // One made in Windows.
+    let path = if line.contains('/') { String::from(line) } else { line.chars().map(|letter| if letter == '\\' { '/' } else { letter }).collect() };
+    if path.to_lowercase().ends_with(".mp3") { Some(path) } else { None }
+}
+
+pub fn read(path: RefPath<'_>) -> Result<Opened, String> {
+    let begun = Instant::now();
+    let file = open_song(path).map_err(|problem| String::from(problem.words()))?;
+    let mut bytes = Vec::new();
+    if file.take(MOST_BYTES as u64 + 1).read_to_end(&mut bytes).is_err() {
+        return Err(String::from("Can't read this playlist"));
+    }
+    if bytes.len() > MOST_BYTES {
+        return Err(String::from("This playlist is too large"));
+    }
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        // The older kind has one byte for each letter.
+        Err(problem) => problem.into_bytes().iter().map(|byte| *byte as char).collect(),
+    };
+    let around = match path.parent() {
+        Some(folder) => folder.to_path_buf(),
+        None => PathBuf::from("."),
+    };
+    let mut read = Opened { found: Found { songs: Vec::new(), all: true }, missing: 0 };
+    for line in text.trim_start_matches('\u{FEFF}').lines() {
+        // Even lines that name no songs take time.
+        if read.found.songs.len() + read.missing == MOST_SONGS || begun.elapsed() > LONGEST_LOOK {
+            read.found.all = false;
+            break;
+        }
+        if let Some(name) = entry(line) {
+            // A whole path takes the place of the folder.
+            let path = around.as_path().join(name);
+            if path.as_path().is_file() {
+                let name = song_name(path.as_path());
+                read.found.songs.push(Item { path, name, within: String::new() });
+            } else {
+                read.missing += 1;
+            }
+        }
+    }
+    Ok(read)
+}

@@ -1,0 +1,21 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, None, Option, Some, length, pos, ℕ, ℤ, ◌*◌, ◌-◌, ◌-ℤ◌, ◌≡◌, ◌≤◌, ◌≤ℤ◌
+from Rattle.rattleamp.types use decoder-Format as Format, sdl-Rect as Rect
+from native.List use get_elem?
+
+-- C text: at most 2 ^ 16 bytes, whose last one is a zero. C reads such text up to its first zero, which is then
+-- among them.
+abbrev pub is_c_text : List ℕ → Type 0
+is_c_text text = (get_elem? text (length text - 1) ≡ Some 0) × (length text ≤ 65536)
+
+-- A number that SDL can add to a few others like it: at most 2 ^ 20 either way.
+abbrev pub small : ℤ → Type 0
+small number = (pos 0 -ℤ pos 1048576 ≤ℤ number) × (number ≤ℤ pos 1048576)
+
+abbrev pub is_small : Rect → Type 0
+is_small area = small area.x × small area.y × small area.w × small area.h
+
+-- How many bytes one frame of sound has, before the format is known and after.
+abbrev pub frame_bytes : Option Format → ℕ
+frame_bytes None = 1
+frame_bytes (Some format) = format.channels * 2

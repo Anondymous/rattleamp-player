@@ -1,0 +1,213 @@
+//! The window that J opens: finds a song by parts of its name, to play it, queue it, or have it play next.
+//! What is typed goes to it once it opens, until another window is clicked.
+
+mod view;
+
+pub use view::{FinderScene, FinderView};
+
+use crate::clicks::Clicks;
+use crate::layout::row_at;
+use crate::look;
+use crate::playlist::Playlist;
+use crate::sdl::{self, Event, Modifiers, Rect};
+use crate::search::Search;
+use crate::songs::SongId;
+
+/// How many rows one notch of the wheel goes.
+const WHEEL_ROWS: i64 = 3;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum FinderKey {
+    Queue,
+    MoveAfter,
+    Jump,
+    Close,
+    /// The small one in the title bar, which does the same.
+    Cross,
+}
+
+#[derive(Clone, Copy)]
+enum Held {
+    Nothing,
+    /// Also whether the mouse is still on it. Letting go elsewhere does nothing.
+    Key(FinderKey, Rect, bool),
+    Scroll,
+    /// The second click of a double click. The song only plays once it is let go: that closes the window, and the end
+    /// of a click in a window that is gone would never be told. Then the next click would be lost.
+    Song(SongId),
+}
+
+/// What becomes of the window.
+#[derive(PartialEq)]
+pub enum Then {
+    Stay,
+    Close,
+    /// It closes, and a song was chosen to play.
+    Jumped(SongId),
+}
+
+pub struct Finder {
+    search: Search,
+    held: Held,
+    clicks: Clicks,
+    /// What the last key did.
+    note: String,
+    /// The key that opens this also types its letter, and so do some with Alt. Until the next key, text is dropped.
+    ignore_text: bool,
+}
+
+impl Finder {
+    pub fn new(playlist: &Playlist) -> Finder {
+        Finder {
+            search: Search::new(playlist.songs(), playlist.current_place(), playlist.named(), look::FINDER_ROWS),
+            held: Held::Nothing,
+            clicks: Clicks::new(),
+            note: String::new(),
+            ignore_text: true,
+        }
+    }
+
+    /// The key that is down was not for this window, but also types its letter.
+    pub fn ignore_letter(&mut self) {
+        self.ignore_text = true;
+    }
+
+    /// Call this once each turn, after the list may have changed.
+    pub fn follow(&mut self, playlist: &Playlist) {
+        self.search.look_again(playlist.songs(), playlist.named());
+    }
+
+    /// The songs that show.
+    pub fn on_screen(&self) -> Vec<SongId> {
+        (0..self.search.rows()).filter_map(|row| self.search.row(row)).map(|(song, _)| song).collect()
+    }
+
+    /// Places count from the corner of this window.
+    pub fn handle(&mut self, event: Event, playlist: &mut Playlist) -> Then {
+        match event {
+            Event::MouseDown(x, y, _) => return self.press(x, y, playlist),
+            // The button was let go where nobody told us.
+            Event::MouseMove(_, _, false) => self.held = Held::Nothing,
+            Event::MouseMove(x, y, true) => match self.held {
+                Held::Key(key, area, _) => self.held = Held::Key(key, area, area.contains(x, y)),
+                Held::Scroll => self.scroll_to(y),
+                Held::Song(_) | Held::Nothing => {}
+            },
+            Event::MouseUp(..) => {
+                let held = self.held;
+                self.held = Held::Nothing;
+                match held {
+                    Held::Key(key, _, true) => return self.push(key, playlist),
+                    Held::Song(song) => return jump(song, playlist),
+                    _ => {}
+                }
+            }
+            Event::RightDown(x, y) => {
+                if let Some(at) = row_at(look::FINDER_ROW, look::FINDER_ROWS, x, y) {
+                    if self.search.choose_row(at) {
+                        return self.push(FinderKey::Queue, playlist);
+                    }
+                }
+            }
+            Event::Wheel(notches) => self.search.scroll(-(notches as i64 * WHEEL_ROWS)),
+            Event::KeyDown { key, held, with } => {
+                if !held {
+                    self.note.clear();
+                    self.ignore_text = with.alt;
+                }
+                return self.key(key, held, with, playlist);
+            }
+            Event::Text(text) if !self.ignore_text => self.search.add(&text, playlist.songs()),
+            _ => {}
+        }
+        Then::Stay
+    }
+
+    fn press(&mut self, x: i32, y: i32, playlist: &mut Playlist) -> Then {
+        self.note.clear();
+        if let Some((key, area)) = look::FINDER_KEYS.iter().find(|(_, area)| area.contains(x, y)) {
+            self.held = Held::Key(*key, *area, true);
+        } else if look::FINDER_TYPING.contains(x, y) {
+            self.search.select_text(false);
+        } else if look::FINDER_SCROLL.area.contains(x, y) {
+            self.held = Held::Scroll;
+            self.scroll_to(y);
+        } else if let Some(row) = row_at(look::FINDER_ROW, look::FINDER_ROWS, x, y) {
+            if self.search.choose_row(row) {
+                if let Some(song) = self.search.chosen() {
+                    if self.clicks.doubles(song) {
+                        self.held = Held::Song(song);
+                    }
+                    return Then::Stay;
+                }
+            }
+        }
+        self.clicks.forget();
+        Then::Stay
+    }
+
+    fn key(&mut self, key: u32, held: bool, with: Modifiers, playlist: &mut Playlist) -> Then {
+        let rows = self.search.rows() as i64;
+        match key {
+            sdl::KEY_UP => self.search.step(-1),
+            sdl::KEY_DOWN => self.search.step(1),
+            sdl::KEY_PAGE_UP => self.search.step(-rows),
+            sdl::KEY_PAGE_DOWN => self.search.step(rows),
+            sdl::KEY_HOME => self.search.step(-(self.search.count() as i64)),
+            sdl::KEY_END => self.search.step(self.search.count() as i64),
+            sdl::KEY_A if with.control => self.search.select_text(true),
+            sdl::KEY_BACKSPACE if with.control => self.search.clear(playlist.songs()),
+            sdl::KEY_BACKSPACE => self.search.delete_letter(playlist.songs()),
+            // Holding any other key down counts once.
+            _ if held => {}
+            sdl::KEY_ENTER | sdl::KEY_PAD_ENTER if with.shift => return self.push(FinderKey::Queue, playlist),
+            sdl::KEY_ENTER | sdl::KEY_PAD_ENTER if with.control => return self.push(FinderKey::MoveAfter, playlist),
+            sdl::KEY_ENTER | sdl::KEY_PAD_ENTER => return self.push(FinderKey::Jump, playlist),
+            sdl::KEY_ESCAPE => return Then::Close,
+            _ if with.control => {}
+            _ if with.alt => {
+                // The letters that are underlined on the keys.
+                if let Some((_, does)) = look::FINDER_LETTERS.iter().find(|(letter, _)| *letter as u32 == key) {
+                    return self.push(*does, playlist);
+                }
+            }
+            _ => {}
+        }
+        Then::Stay
+    }
+
+    /// Does what this key says, with the chosen song.
+    fn push(&mut self, key: FinderKey, playlist: &mut Playlist) -> Then {
+        match (key, self.search.chosen()) {
+            (FinderKey::Close | FinderKey::Cross, _) => return Then::Close,
+            (_, None) => {}
+            (FinderKey::Jump, Some(song)) => return jump(song, playlist),
+            (FinderKey::Queue, Some(song)) => {
+                let before = playlist.turn(song).is_some();
+                playlist.queue_or_not(song);
+                self.note = match playlist.turn(song) {
+                    Some(turn) => format!("Number {} in the queue", turn),
+                    None if before => String::from("Out of the queue"),
+                    None => String::from("The queue is full"),
+                };
+            }
+            (FinderKey::MoveAfter, Some(song)) => {
+                let moved = playlist.move_after_current(song);
+                self.note = String::from(if moved { "Moved after the current song" } else { "That is the current song" });
+            }
+        }
+        Then::Stay
+    }
+
+    fn scroll_to(&mut self, y: i32) {
+        self.search.scroll_to_part(look::FINDER_SCROLL.along(y));
+    }
+}
+
+fn jump(song: SongId, playlist: &mut Playlist) -> Then {
+    // This highlights it in the playlist.
+    let place = playlist.songs().place(song);
+    playlist.select_only(place.map(|place| (place, place)));
+    playlist.play(song);
+    Then::Jumped(song)
+}

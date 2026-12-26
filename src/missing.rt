@@ -1,0 +1,33 @@
+//! Looks for songs whose files are gone, a few at a time, so that the sound goes on. This counts on a quick disk: a
+//! slow or sleeping one, such as a network drive, would hold up the sound.
+
+use std::time::{Duration, Instant};
+
+use crate::songs::{SongId, Songs};
+
+/// The most time that one turn spends on this, as far as the disk allows.
+const SHARE: Duration = Duration::from_millis(5);
+
+pub struct Missing { songs: Vec<SongId>, next: usize, pub gone: Vec<SongId> }
+
+impl Missing {
+    pub fn new(songs: &Songs) -> Missing {
+        Missing { songs: songs.list().iter().map(|song| song.id).collect(), next: 0, gone: Vec::new() }
+    }
+
+    /// Whether every song has been looked at now. Songs that were taken out meanwhile are left out.
+    pub fn pump(&mut self, songs: &Songs) -> bool {
+        let begun = Instant::now();
+        while self.next < self.songs.len() {
+            if begun.elapsed() >= SHARE {
+                return false;
+            }
+            let id = self.songs[self.next];
+            if songs.get(id).is_some_and(|song| !song.item.path.exists()) {
+                self.gone.push(id);
+            }
+            self.next += 1;
+        }
+        true
+    }
+}

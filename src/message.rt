@@ -1,0 +1,40 @@
+//! A message of a known size from the helper. Only a whole one from a helper that ended well counts.
+
+use std::fs::File;
+use std::time::{Duration, Instant};
+
+use crate::problem::Problem;
+use crate::process::{Got, Job, Process};
+
+pub struct Message {
+    process: Process,
+    started: Instant,
+    patience: Duration,
+    size: usize,
+    bytes: Vec<u8>,
+}
+
+impl Message {
+    /// Starts a helper on the file, from its current position. After `patience` without the end of the
+    /// message, it counts as failed.
+    pub fn start(job: Job, file: &File, size: usize, patience: Duration) -> Result<Message, Problem> {
+        Ok(Message { process: Process::start(job, file)?, started: Instant::now(), patience, size, bytes: Vec::new() })
+    }
+
+    /// Takes in what is ready, and never waits. None while there is more to come. After that, drop it.
+    pub fn pump(&mut self) -> Option<Result<Vec<u8>, Problem>> {
+        let mut buffer = [0u8; 16 * 1024];
+        loop {
+            match self.process.read(&mut buffer) {
+                Got::Bytes(count) if self.bytes.len() + count <= self.size => {
+                    self.bytes.extend_from_slice(&buffer[..count]);
+                }
+                Got::Nothing if self.started.elapsed() < self.patience => return None,
+                Got::Nothing => return Some(Err(Problem::song("This took too long to read"))),
+                Got::Finished if self.bytes.len() == self.size => return Some(Ok(std::mem::take(&mut self.bytes))),
+                Got::Bytes(_) | Got::Finished => return Some(Err(Problem::song("The decoder sent something odd"))),
+                Got::Failed(problem) => return Some(Err(problem)),
+            }
+        }
+    }
+}

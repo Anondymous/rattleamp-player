@@ -1,0 +1,130 @@
+//! What the window for finding a song shows, and drawing it. It has Rattleamp's own look, with any skin.
+
+use crate::art::{Art, around, draw_key};
+use crate::look;
+use crate::playlist::Playlist;
+use crate::scene::{Line, Mark, Typed, line};
+use crate::sdl::{Color, Picture, Rect, Window};
+use crate::shapes::Canvas;
+use crate::texts::{Side, Texts};
+use crate::view::{Columns, Style, case, draw_lines, draw_scroll_bar, draw_sign, draw_typed, fonts, panel};
+
+use super::{Finder, FinderKey, Held};
+
+#[derive(PartialEq)]
+pub struct FinderScene {
+    pub text: Typed,
+    /// Whether letters go there.
+    typing: bool,
+    /// How many songs were found, and out of how many.
+    pub found: (usize, usize),
+    pub lines: Vec<Line>,
+    pub note: String,
+    scroll_step: i32,
+    scrolling: bool,
+    pressed: Option<FinderKey>,
+}
+
+impl FinderScene {
+    pub fn now(finder: &Finder, playlist: &Playlist, typing: bool) -> FinderScene {
+        let search = &finder.search;
+        let mut lines = Vec::new();
+        for (id, chosen) in (0..search.rows()).filter_map(|row| search.row(row)) {
+            if let (Some(place), Some(song)) = (playlist.songs().place(id), playlist.songs().get(id)) {
+                let line = line(place, song, playlist, chosen);
+                // Only the chosen one stands out here, not the one that is on.
+                let mark = if line.mark == Mark::Current { Mark::Plain } else { line.mark };
+                lines.push(Line { number: String::new(), selected: false, mark, ..line });
+            }
+        }
+        FinderScene {
+            text: Typed::now(search.text()),
+            typing,
+            found: (search.count(), playlist.songs().len()),
+            lines,
+            note: finder.note.clone(),
+            scroll_step: (search.scrolled() * look::FINDER_SCROLL.steps as f64) as i32,
+            scrolling: matches!(finder.held, Held::Scroll),
+            pressed: match finder.held {
+                Held::Key(key, _, true) => Some(key),
+                _ => None,
+            },
+        }
+    }
+}
+
+pub struct FinderView { texts: Texts, art: Art<Picture>, drawn: Option<FinderScene> }
+
+impl FinderView {
+    /// `folder` holds the fonts.
+    pub fn new(window: &Window, folder: &str, art: &Art<Canvas>) -> Result<FinderView, String> {
+        let mut texts = Texts::new(fonts(window, folder)?);
+        texts.keep_for(look::FINDER_ROWS);
+        Ok(FinderView { texts, art: art.copy_for(window)?, drawn: None })
+    }
+
+    /// Makes the next `draw` draw, even if nothing has changed.
+    pub fn forget(&mut self) {
+        self.drawn = None;
+    }
+
+    /// Draws all of it, if anything has changed.
+    pub fn draw(&mut self, window: &Window, scene: FinderScene) {
+        if self.drawn.as_ref() == Some(&scene) {
+            return;
+        }
+        let whole = Rect { x: 0, y: 0, w: look::FINDER_WIDTH, h: look::FINDER_HEIGHT };
+        window.draw_in(whole, 0);
+        case(window, whole);
+        self.text(window, Style::Name, look::INK, Side::Middle, look::FINDER_NAME, "Jump to file");
+        let found = format!("Search for text (found {}/{})", scene.found.0, scene.found.1);
+        self.text(window, Style::Note, look::INK, Side::Left, look::FINDER_FOUND, &found);
+        self.text(window, Style::Note, look::RED, Side::Right, look::FINDER_NOTE, &scene.note);
+
+        panel(window, look::FINDER_TYPING, look::LIST, look::LIST_SHADE);
+        draw_typed(window, &mut self.texts, &scene.text, scene.typing, look::FINDER_TYPED, look::FINDER_TYPING.w - 2 * look::FINDER_TEXT_IN);
+
+        panel(window, look::FINDER_PANEL, look::LIST, look::LIST_SHADE);
+        let columns = Columns { name_width: look::FINDER_NAME_WIDTH, turn_x: look::FINDER_TURN_X, length_x: look::FINDER_LENGTH_X };
+        draw_lines(window, &mut self.texts, &scene.lines, look::FINDER_ROW, &columns);
+        if scene.lines.is_empty() && scene.found.1 > 0 {
+            let row = look::FINDER_ROW;
+            let line = look::Line { x: look::ROW_NAME_X, y: row.y, h: row.h };
+            self.text(window, Style::Row, look::CREAM, Side::Left, line, "No song has all of these words.");
+        }
+        draw_scroll_bar(window, &self.art, &look::FINDER_SCROLL, scene.scroll_step, scene.scrolling);
+        for (key, area) in look::FINDER_KEYS {
+            self.key(window, key, area, scene.pressed == Some(key));
+        }
+        window.show();
+        self.drawn = Some(scene);
+    }
+
+    fn key(&mut self, window: &Window, key: FinderKey, area: Rect, pressed: bool) {
+        let by = if pressed { 1 } else { 0 };
+        // Enter does what this one says.
+        if key == FinderKey::Jump {
+            window.fill(around(around(area)), look::RED);
+        }
+        draw_key(window, if pressed { &self.art.key.down } else { &self.art.key.up }, area);
+        let word = match key {
+            FinderKey::Queue => "Queue file",
+            FinderKey::MoveAfter => "Move after current",
+            FinderKey::Jump => "Jump to file",
+            FinderKey::Close => "Close",
+            FinderKey::Cross => {
+                return draw_sign(window, &self.art.close, area, pressed);
+            }
+        };
+        let mut width = |text: &str| self.texts.picture(window, Style::Note.font(), look::INK, text).map_or(0, |picture| picture.w);
+        let (all, one) = (width(word), width(&word[..1]));
+        let line = look::Line { x: area.x + (area.w - all) / 2 + by, y: area.y + by, h: area.h };
+        self.text(window, Style::Note, look::INK, Side::Left, line, word);
+        // The first letter does it with Alt.
+        window.fill(Rect { x: line.x, y: line.y + area.h / 2 + look::FINDER_UNDERLINE, w: one, h: 2 }, look::INK);
+    }
+
+    fn text(&mut self, window: &Window, style: Style, color: Color, side: Side, line: look::Line, text: &str) {
+        self.texts.draw(window, style.font(), color, side, line, text);
+    }
+}

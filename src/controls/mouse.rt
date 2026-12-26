@@ -1,0 +1,171 @@
+//! The mouse while it holds something, inside our windows and outside them. SDL says where it is only inside. Outside there
+//! is one event at the edge, and then, for no window, that the button was let go.
+
+use super::{Controls, Held};
+use crate::dock::{Joint, PULL, steps};
+use crate::playlist::Playlist;
+use crate::sdl::{Modifiers, Rect, Window};
+
+impl Controls {
+    /// Every move of the mouse comes here first, with its place in the window that has its events: the list's own, or else
+    /// the player's. At the edge it can be anywhere outside, as SDL goes no further.
+    pub fn mouse_moved_in(&mut self, own_list_window: bool, x: i32, y: i32) {
+        let list = self.layout.list;
+        let (w, h) = if own_list_window { (list.w, list.h) } else { self.layout.window(self.dock.shape.apart) };
+        self.mouse_is_outside = !(Rect { x: 1, y: 1, w: w - 2, h: h - 2 }).contains(x, y);
+    }
+
+    pub fn press(&mut self, x: i32, y: i32, with: Modifiers, playlist: &mut Playlist) {
+        if let Some((key, area)) = self.layout.key_at(x, y) {
+            self.held = Held::Key(key, area, true);
+        } else if self.layout.volume.area.contains(x, y) {
+            self.held = Held::Volume;
+            self.set_volume(x, playlist);
+        } else if self.layout.balance.area.contains(x, y) {
+            self.held = Held::Balance;
+            self.set_balance(x, playlist);
+        } else if self.layout.seek.area.contains(x, y) {
+            if playlist.length().is_some() {
+                self.held = Held::Seek(self.layout.seek.along(x));
+            }
+        } else if self.layout.clock.contains(x, y) {
+            self.time_left = !self.time_left;
+        } else if self.layout.picture.contains(x, y) {
+            self.shape = self.shape.next();
+        } else if self.layout.scroll.is_some_and(|bar| bar.area.contains(x, y)) {
+            self.held = Held::Scroll;
+            self.scroll_to(y, playlist);
+        } else if self.layout.grip.contains(x, y) {
+            let shape = &self.dock.shape;
+            self.held = Held::Grip { from: self.on_screen_at(x, y), wider: shape.wider, taller: shape.taller, most: self.most_taller() };
+        } else if self.layout.handles.iter().any(|area| area.contains(x, y)) {
+            // While it is apart, the desktop takes these clicks.
+            self.held = Held::Handle { from: self.on_screen_at(x, y), place: self.list_place(), free: false };
+        } else if let Some(row) = self.layout.row_at(x, y) {
+            let add = x >= self.layout.add_from && playlist.songs().len() > 0;
+            match self.song_on(row, playlist) {
+                Some(song) => self.press_song(song, y, with, playlist),
+                None => self.choose(row, add, playlist),
+            }
+            return;
+        }
+        self.clicks.forget();
+    }
+
+    pub fn release(&mut self, playlist: &mut Playlist, window: &Window) {
+        match (&self.held, playlist.length()) {
+            (Held::Key(key, _, true), _) => self.push(*key, playlist, window),
+            (Held::Seek(part), Some(length)) => playlist.seek(*part * length),
+            _ => {}
+        }
+        self.held = Held::Nothing;
+    }
+
+    /// The mouse moved while its button is down.
+    pub fn move_held(&mut self, x: i32, y: i32, playlist: &mut Playlist) {
+        match &mut self.held {
+            Held::Songs(grab) => grab.moved(y),
+            Held::Key(_, area, on) => *on = area.contains(x, y),
+            Held::Seek(part) => *part = self.layout.seek.along(x),
+            Held::Volume => self.set_volume(x, playlist),
+            Held::Balance => self.set_balance(x, playlist),
+            Held::Scroll => self.scroll_to(y, playlist),
+            Held::Popup { .. } => self.popup_moved(x, y),
+            // `follow_mouse` looks after these.
+            Held::Handle { .. } | Held::Grip { .. } | Held::Nothing => {}
+        }
+    }
+
+    /// The button was let go outside our windows. What it held stays where the mouse last had it.
+    pub fn let_go_outside(&mut self, playlist: &mut Playlist, window: &Window) {
+        match &mut self.held {
+            // `follow_mouse` looks after these.
+            Held::Handle { .. } | Held::Grip { .. } => return,
+            Held::Songs(grab) => {
+                let y = grab.at();
+                self.drop_songs(y, playlist);
+            }
+            Held::Key(_, _, on) => *on = false,
+            // There is nothing to choose there.
+            Held::Popup { .. } => self.popup_released(-1, -1, playlist),
+            _ => {}
+        }
+        self.release(playlist, window);
+    }
+
+    /// While the mouse is outside our windows, this follows it for the sliders and for songs. Of the first, all that go by
+    /// `x` are in the player. The rest goes by `y` and is in the list. (The scroll bar of the window for finding a song
+    /// stays where the mouse left that window.)
+    fn follow_outside(&mut self, playlist: &mut Playlist, window: &Window) {
+        if !self.mouse_is_outside || !matches!(self.held, Held::Seek(_) | Held::Volume | Held::Balance | Held::Scroll | Held::Songs(_)) {
+            return;
+        }
+        let ((x, y), down) = window.mouse();
+        self.move_held(x - self.player_place.0, y - self.list_place().1 + self.layout.list.y, playlist);
+        if !down {
+            self.let_go_outside(playlist, window);
+        }
+    }
+
+    /// Pulls the list off or makes it larger, if the mouse holds it. Call this once each turn. It doesn't go by
+    /// events, as those count from the corner of a window that changes or moves meanwhile.
+    pub fn follow_mouse(&mut self, playlist: &mut Playlist, window: &Window) {
+        self.follow_outside(playlist, window);
+        let from = match self.held {
+            Held::Handle { from, .. } | Held::Grip { from, .. } => from,
+            _ => return,
+        };
+        let (at, down) = window.mouse();
+        let by = (at.0 - from.0, at.1 - from.1);
+        match self.held {
+            Held::Handle { from, place, free } => {
+                let free = self.pull(by, place, free);
+                self.held = Held::Handle { from, place, free };
+            }
+            Held::Grip { wider, taller, most, .. } => {
+                let step = self.layout.step;
+                self.dock.resize(wider + steps(by.0, step.0), taller + steps(by.1, step.1), most);
+            }
+            _ => {}
+        }
+        if !down {
+            if let Held::Handle { free, .. } = self.held {
+                // A list that never got away goes back.
+                let joint = if free || !self.dock.shape.apart { self.dock.would_join } else { Some(Joint::Under) };
+                self.dock.join(joint);
+            }
+            self.dock.has_moved(false);
+            self.held = Held::Nothing;
+        }
+    }
+
+    /// The mouse holds the list, and has gone this far. The list was at `place` on the screen. Near one of the player's
+    /// edges it jumps to where it would dock. Says whether it is `free`, now or before.
+    pub fn pull(&mut self, by: (i32, i32), place: (i32, i32), free: bool) -> bool {
+        if !self.dock.shape.apart && by.0.abs() <= PULL && by.1.abs() <= PULL {
+            return free;
+        }
+        self.dock.shape.apart = true;
+        self.dock.side = None;
+        let (player, size) = (self.player_area(), self.layout.list);
+        let list = Rect { x: place.0 + by.0, y: place.1 + by.1, ..size };
+        let joint = Joint::near(player, list);
+        let free = free || joint != Some(Joint::Under);
+        self.dock.would_join = if free { joint } else { None };
+        self.dock.place = match self.dock.would_join {
+            Some(joint) => joint.place(player, size.w),
+            None => (list.x, list.y),
+        };
+        free
+    }
+
+    /// Whether the mouse holds the list, to pull it off or to make it larger.
+    pub fn holds_list(&self) -> bool {
+        matches!(self.held, Held::Handle { .. } | Held::Grip { .. })
+    }
+
+    /// Whether the list is being pulled off.
+    pub fn is_pulling(&self) -> bool {
+        matches!(self.held, Held::Handle { .. })
+    }
+}

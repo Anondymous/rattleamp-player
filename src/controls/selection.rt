@@ -1,0 +1,152 @@
+//! Selecting songs in the list, and what is done with the selected ones by key and by click.
+
+use super::{Controls, Grab, Held, Showing};
+use crate::playlist::Playlist;
+use crate::sdl::Modifiers;
+use crate::songs::SongId;
+
+/// Where Shift and a click select from, and the arrow keys go on from.
+enum Anchor {
+    Nothing,
+    /// The song that was last clicked without Shift, chosen with Up or Down, or jumped to.
+    Song(SongId),
+    /// The selected songs were just taken out before this one, or at the end of the list. This counts only while the list
+    /// has this edition: once songs come, go or move, it says nothing any more.
+    Gap { before: Option<SongId>, edition: usize },
+}
+
+pub struct Selection { anchor: Anchor }
+
+impl Selection {
+    pub fn new() -> Selection {
+        Selection { anchor: Anchor::Nothing }
+    }
+
+    pub fn start_at(&mut self, song: SongId) {
+        self.anchor = Anchor::Song(song);
+    }
+
+    /// Takes the selected songs out of the list, and goes on from where the first of them was.
+    pub fn remove_selected(&mut self, playlist: &mut Playlist) {
+        let first = playlist.songs().list().iter().position(|song| song.selected);
+        playlist.remove_selected();
+        if let Some(place) = first {
+            let songs = playlist.songs();
+            self.anchor = Anchor::Gap { before: songs.at(place).map(|song| song.id), edition: songs.edition() };
+        }
+    }
+
+    /// The place of the first song after the gap, or the list's length.
+    fn gap(&self, playlist: &Playlist) -> Option<usize> {
+        let songs = playlist.songs();
+        match self.anchor {
+            Anchor::Gap { before, edition } if edition == songs.edition() => Some(before.and_then(|id| songs.place(id)).unwrap_or(songs.len())),
+            _ => None,
+        }
+    }
+
+    /// The selected song. Of several, the one that the keys go on from, or else the first.
+    fn one(&self, playlist: &Playlist) -> Option<SongId> {
+        let songs = playlist.songs();
+        match self.anchor {
+            Anchor::Song(id) if songs.get(id).is_some_and(|song| song.selected) => Some(id),
+            _ => songs.list().iter().find(|song| song.selected).map(|song| song.id),
+        }
+    }
+
+    /// The place that Shift and a click on `to` select from. Upwards from a gap, that is the song before it.
+    fn range_start(&self, to: usize, playlist: &Playlist) -> usize {
+        match (&self.anchor, self.gap(playlist)) {
+            (Anchor::Song(id), _) => playlist.songs().place(*id).unwrap_or(to),
+            (_, Some(gap)) if to < gap => gap - 1,
+            (_, Some(gap)) => gap,
+            _ => to,
+        }
+    }
+
+    /// The place that Up or Down select next: beside the selected song, or beside the gap, or else where we are in the list.
+    fn step(&self, up: bool, playlist: &Playlist) -> usize {
+        let last = playlist.songs().len().saturating_sub(1);
+        match (self.one(playlist).and_then(|song| playlist.songs().place(song)), self.gap(playlist)) {
+            (Some(place), _) | (None, Some(place)) if up => place.saturating_sub(1),
+            (Some(place), _) => (place + 1).min(last),
+            (None, Some(gap)) => gap.min(last),
+            (None, None) => playlist.current_place(),
+        }
+    }
+}
+
+impl Controls {
+    /// The button went down on a song in the list. With Ctrl it is selected too, or no longer. With Shift, all from the last
+    /// one that was clicked. Otherwise only this one is, and the second click of a double click plays it. But if it was
+    /// selected already, the others stay so for now: they may be there to be dragged with it. `drop_songs` sees to them once
+    /// the button is let go. Whatever is selected after this can be dragged.
+    pub fn press_song(&mut self, song: SongId, y: i32, with: Modifiers, playlist: &mut Playlist) {
+        let place = match playlist.songs().place(song) {
+            Some(place) => place,
+            None => return,
+        };
+        let is_selected = |playlist: &Playlist| playlist.songs().get(song).is_some_and(|song| song.selected);
+        let was_selected = is_selected(playlist);
+        let plain = !with.control && !with.shift;
+        if !plain {
+            self.clicks.forget();
+        }
+        if with.control {
+            playlist.select(song, !was_selected);
+            self.selection.start_at(song);
+        } else if with.shift {
+            let from = self.selection.range_start(place, playlist);
+            playlist.select_only(Some((from.min(place), from.max(place))));
+            // The next one starts from the same song.
+            if let Some(first) = playlist.songs().at(from) {
+                self.selection.start_at(first.id);
+            }
+        } else {
+            if !was_selected {
+                playlist.select_only(Some((place, place)));
+            }
+            self.selection.start_at(song);
+            if self.clicks.doubles(song) {
+                self.focus.asked_for_song();
+                playlist.play(song);
+            }
+        }
+        if is_selected(playlist) {
+            self.held = Held::Songs(Grab::new(song, y, was_selected && plain));
+        }
+    }
+
+    /// Selects the song above the selected one, or below it, and no other.
+    pub fn select_next(&mut self, up: bool, playlist: &mut Playlist) {
+        let place = self.selection.step(up, playlist);
+        self.focus.browsed();
+        playlist.select_only(Some((place, place)));
+        if let Some(song) = playlist.songs().at(place) {
+            self.selection.start_at(song.id);
+        }
+        self.show(place, playlist);
+    }
+
+    pub fn play_selected(&mut self, playlist: &mut Playlist) {
+        if self.focus.is_old_enter() {
+            return;
+        }
+        self.focus.asked_for_song();
+        match self.selection.one(playlist) {
+            Some(song) => playlist.play(song),
+            None => self.note = String::from("Click a song to select it"),
+        }
+    }
+
+    pub fn move_selected(&mut self, up: bool, playlist: &mut Playlist) {
+        playlist.move_selected(up);
+        let songs = playlist.songs().list();
+        let edge = if up { songs.iter().position(|song| song.selected) } else { songs.iter().rposition(|song| song.selected) };
+        match edge {
+            Some(place) if self.showing == Showing::Songs => self.show(place, playlist),
+            Some(_) => {}
+            None => self.note = String::from("Click a song to select it"),
+        }
+    }
+}

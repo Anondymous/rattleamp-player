@@ -1,0 +1,275 @@
+//! The order that songs play in, and where we are in it.
+
+use crate::random::Random;
+use crate::songs::{SongId, Songs};
+
+/// More than this can't be queued, so that a queue can't grow for ever.
+const LONGEST_QUEUE: usize = 99;
+
+/// Where we are beside the current song. This is `At` it, but for a song that was taken out of the list and is still on.
+#[derive(Clone, Copy, PartialEq)]
+enum Stand {
+    At,
+    /// The current song took the place of the one that is on, and comes next.
+    Before,
+    /// The one that is on was the last in the order. The current song came before it.
+    After,
+}
+
+pub struct Order {
+    /// The song we are at. None only if there are no songs.
+    current: Option<SongId>,
+    /// Other than `At` only while there is a `Playlist::taken_out`.
+    stand: Stand,
+    /// When shuffling, every song once, in the order to play. Otherwise that is the order of the list.
+    mixed: Option<Vec<SongId>>,
+    /// Songs that go before all others, in this order.
+    queue: Vec<SongId>,
+    pub repeat: bool,
+}
+
+impl Order {
+    pub fn new() -> Order {
+        Order { current: None, stand: Stand::At, mixed: None, queue: Vec::new(), repeat: false }
+    }
+
+    pub fn shuffle(&self) -> bool {
+        self.mixed.is_some()
+    }
+
+    pub fn current(&self) -> Option<SongId> {
+        self.current
+    }
+
+    /// Puts a song at the end of the queue, or takes it out if it is in it.
+    pub fn queue_or_not(&mut self, song: SongId) {
+        if self.queue.contains(&song) {
+            self.queue.retain(|queued| *queued != song);
+        } else if self.queue.len() < LONGEST_QUEUE {
+            self.queue.push(song);
+        }
+    }
+
+    /// This song's turn in the queue, counted from 1.
+    pub fn turn(&self, song: SongId) -> Option<usize> {
+        self.queue.iter().position(|queued| *queued == song).map(|at| at + 1)
+    }
+
+    /// The song this many steps from the current one, without the queue. None past either end.
+    fn neighbor(&self, songs: &Songs, step: i64) -> Option<SongId> {
+        let at = match &self.mixed {
+            Some(mixed) => mixed.iter().position(|song| Some(*song) == self.current)?,
+            None => songs.place(self.current?)?,
+        };
+        let to = at as i64 + step;
+        if to < 0 {
+            return None;
+        }
+        self.nth(songs, to as usize)
+    }
+
+    fn nth(&self, songs: &Songs, at: usize) -> Option<SongId> {
+        match &self.mixed {
+            Some(mixed) => mixed.get(at).copied(),
+            None => songs.at(at).map(|song| song.id),
+        }
+    }
+
+    /// The song that `next` would go to. None if there is none, or if a new round will be mixed first.
+    pub fn peek(&self, songs: &Songs) -> Option<SongId> {
+        if let Some(song) = self.queue.first() {
+            return Some(*song);
+        }
+        if self.stand == Stand::Before {
+            return self.current;
+        }
+        let again = if self.repeat && !self.shuffle() { self.nth(songs, 0) } else { None };
+        self.neighbor(songs, 1).or(again)
+    }
+
+    /// Goes one song on. Says whether there was one.
+    pub fn next(&mut self, songs: &Songs, random: &mut Random) -> bool {
+        if !self.queue.is_empty() {
+            self.jump(self.queue[0]);
+            return true;
+        }
+        if self.stand == Stand::Before {
+            self.arrive();
+            return self.current.is_some();
+        }
+        if let Some(song) = self.neighbor(songs, 1) {
+            self.current = Some(song);
+            self.arrive();
+            return true;
+        }
+        if !self.repeat || self.current.is_none() {
+            return false;
+        }
+        if let Some(mixed) = &mut self.mixed {
+            random.mix(mixed);
+            // Not the same song twice in a row.
+            if mixed.first().copied() == self.current {
+                let last = mixed.len() - 1;
+                mixed.swap(0, last);
+            }
+        }
+        self.current = self.nth(songs, 0);
+        self.arrive();
+        true
+    }
+
+    /// Goes one song back. Says whether there was one.
+    pub fn previous(&mut self, songs: &Songs) -> bool {
+        if self.stand == Stand::After {
+            self.arrive();
+            return true;
+        }
+        if let Some(song) = self.neighbor(songs, -1) {
+            self.current = Some(song);
+            self.arrive();
+            return true;
+        }
+        if !self.repeat || self.shuffle() || songs.len() == 0 {
+            return false;
+        }
+        self.current = self.nth(songs, songs.len() - 1);
+        self.arrive();
+        true
+    }
+
+    /// Goes to a song that was picked. When shuffling, the rest of the order stays as it was, so that
+    /// no song comes twice. If it was in the queue, its turn is now.
+    pub fn jump(&mut self, song: SongId) {
+        self.queue.retain(|queued| *queued != song);
+        if self.current != Some(song) {
+            self.put_next(song);
+            self.current = Some(song);
+        }
+        self.arrive();
+    }
+
+    /// The song that was taken out of the list is over. From now on we are at the current one.
+    pub fn arrive(&mut self) {
+        self.stand = Stand::At;
+    }
+
+    /// Whether the current song is still to come.
+    pub fn waits(&self) -> bool {
+        self.stand == Stand::Before
+    }
+
+    /// Makes this song the next one. Without shuffle that is only right if it is there in the list too.
+    pub fn put_next(&mut self, song: SongId) {
+        if self.current == Some(song) {
+            // It came before the one that is on. Now it follows it.
+            if self.stand == Stand::After {
+                self.stand = Stand::Before;
+            }
+            return;
+        }
+        let waits = self.waits();
+        if let Some(mixed) = &mut self.mixed {
+            mixed.retain(|one| *one != song);
+            let at = match mixed.iter().position(|one| Some(*one) == self.current) {
+                Some(at) if waits => at,
+                Some(at) => at + 1,
+                None => 0,
+            };
+            mixed.insert(at, song);
+        }
+        if waits {
+            self.current = Some(song);
+        }
+    }
+
+    /// Either way, it goes on from the current song.
+    pub fn set_shuffle(&mut self, on: bool, songs: &Songs, random: &mut Random) {
+        self.mixed = None;
+        if on {
+            let mut mixed: Vec<SongId> = Vec::new();
+            mixed.extend(self.current);
+            for song in songs.list() {
+                if Some(song.id) != self.current {
+                    mixed.push(song.id);
+                }
+            }
+            if mixed.len() > 1 {
+                random.mix(&mut mixed[1..]);
+            }
+            self.mixed = Some(mixed);
+        }
+    }
+
+    /// The songs that would play from here on, if the list ended where it does.
+    pub fn after(&self, songs: &Songs) -> Vec<SongId> {
+        let mut after = Vec::new();
+        let mut past = false;
+        let waits = self.waits();
+        let mut add = |song: SongId| {
+            if past || waits && Some(song) == self.current {
+                after.push(song);
+            }
+            past = past || Some(song) == self.current;
+        };
+        match &self.mixed {
+            Some(mixed) => mixed.iter().for_each(|song| add(*song)),
+            None => songs.list().iter().for_each(|song| add(song.id)),
+        }
+        after
+    }
+
+    /// Makes this fit the list again after any change to it. `after` is what `after` said before the
+    /// change. If the current song is gone, the next of those that is left takes its place, or else the
+    /// last song in the order. `plays_on` says whether a song is on that is in the list no longer.
+    pub fn mend(&mut self, songs: &Songs, after: &[SongId], plays_on: bool, random: &mut Random) {
+        self.queue.retain(|song| songs.has(*song));
+        if let Some(mixed) = &mut self.mixed {
+            mixed.retain(|song| songs.has(*song));
+        }
+        // Whether the current song comes after the one that is on, if that was taken out.
+        let mut follows = self.stand != Stand::After;
+        match self.current {
+            Some(song) if songs.has(song) => {}
+            Some(_) => {
+                let heir = after.iter().find(|song| songs.has(**song)).copied();
+                // With none left after it, the last one in the order.
+                let last = match &self.mixed {
+                    Some(mixed) => mixed.last().copied(),
+                    None => songs.list().last().map(|song| song.id),
+                };
+                self.current = heir.or(last);
+                follows = heir.is_some();
+            }
+            None => self.current = songs.at(0).map(|song| song.id),
+        }
+        self.stand = match (plays_on && self.current.is_some(), follows) {
+            (false, _) => Stand::At,
+            (true, true) => Stand::Before,
+            (true, false) => Stand::After,
+        };
+        if let Some(mixed) = &mut self.mixed {
+            let mut known = vec![false; songs.len()];
+            for song in &*mixed {
+                if let Some(place) = songs.place(*song) {
+                    known[place] = true;
+                }
+            }
+            let old = mixed.len();
+            for (song, known) in songs.list().iter().zip(known) {
+                if !known {
+                    mixed.push(song.id);
+                }
+            }
+            // New songs come at any time from now on, so what is still to come is mixed again.
+            let next = mixed.iter().position(|song| Some(*song) == self.current).map_or(0, |at| at + 1);
+            if mixed.len() > old {
+                // With an empty list before, the first song is new too.
+                let from = if old == 0 { 0 } else { next };
+                random.mix(&mut mixed[from..]);
+                if old == 0 {
+                    self.current = mixed.first().copied();
+                }
+            }
+        }
+    }
+}

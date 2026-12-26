@@ -1,0 +1,171 @@
+//! Which songs have the words that were typed, and which of them is chosen.
+
+use std::time::{Duration, Instant};
+
+use crate::ask::Entry;
+use crate::songs::{SongId, Songs};
+
+/// Nobody types more than this to find a song.
+const LONGEST: usize = 40;
+/// While titles are still being found, the search looks again this often.
+const AGAIN: Duration = Duration::from_millis(100);
+
+pub struct Search {
+    text: Entry,
+    /// The songs that match.
+    found: Vec<SongId>,
+    /// Which of them is chosen.
+    chosen: usize,
+    /// Which of them is on the first row of results.
+    top: usize,
+    /// How many rows there are for results.
+    rows: usize,
+    looked: Instant,
+    /// How many songs had got their title when it last looked again, and the list's edition then.
+    named: usize,
+    edition: usize,
+}
+
+impl Search {
+    /// Shows every song at first, with this one chosen.
+    pub fn new(songs: &Songs, current: usize, named: usize, rows: usize) -> Search {
+        let mut search = Search {
+            text: Entry::new(LONGEST),
+            found: songs.list().iter().map(|song| song.id).collect(),
+            chosen: 0,
+            top: 0,
+            rows,
+            looked: Instant::now(),
+            named,
+            edition: songs.edition(),
+        };
+        search.choose(current as i64);
+        search
+    }
+
+    /// What was typed.
+    pub fn text(&self) -> &Entry {
+        &self.text
+    }
+
+    pub fn select_text(&mut self, all: bool) {
+        if all { self.text.select_all() } else { self.text.select_none() }
+    }
+
+    pub fn add(&mut self, typed: &str, songs: &Songs) {
+        self.text.add(typed, |_| true);
+        self.find(songs);
+    }
+
+    pub fn delete_letter(&mut self, songs: &Songs) {
+        self.text.delete_letter();
+        self.find(songs);
+    }
+
+    pub fn clear(&mut self, songs: &Songs) {
+        self.text.clear();
+        self.find(songs);
+    }
+
+    /// A song matches if every word is somewhere in its title, artist, file name or folder.
+    /// This takes a few milliseconds for 5000 songs, so it can start afresh for each letter.
+    fn find(&mut self, songs: &Songs) {
+        let text = self.text.text().to_lowercase();
+        self.found.clear();
+        for song in songs.list() {
+            if text.split_whitespace().all(|word| song.sought.contains(word)) {
+                self.found.push(song.id);
+            }
+        }
+        self.chosen = 0;
+        self.top = 0;
+    }
+
+    /// Adds the songs that match now that they have got their title, and drops those that are gone. The chosen one stays chosen, on
+    /// the same row.
+    pub fn look_again(&mut self, songs: &Songs, named: usize) {
+        if songs.edition() == self.edition && (named == self.named || self.looked.elapsed() < AGAIN) {
+            return;
+        }
+        self.named = named;
+        self.edition = songs.edition();
+        self.looked = Instant::now();
+        let chosen = self.chosen();
+        let row = self.chosen as i64 - self.top as i64;
+        self.find(songs);
+        for at in 0..self.found.len() {
+            if Some(self.found[at]) == chosen {
+                self.chosen = at;
+                self.scroll(at as i64 - row);
+            }
+        }
+    }
+
+    /// Moves the choice this many songs down, or up if it is negative.
+    pub fn step(&mut self, by: i64) {
+        self.choose(self.chosen as i64 + by);
+    }
+
+    /// Chooses this result, or the nearest that there is, and scrolls so that it shows.
+    fn choose(&mut self, at: i64) {
+        self.chosen = within(at, self.found.len());
+        if self.chosen < self.top {
+            self.top = self.chosen;
+        } else if self.chosen >= self.top + self.rows {
+            self.top = self.chosen + 1 - self.rows;
+        }
+    }
+
+    pub fn scroll(&mut self, by: i64) {
+        self.top = within(self.top as i64 + by, self.last_top() + 1);
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Chooses the result on this row. False if there is none.
+    pub fn choose_row(&mut self, row: usize) -> bool {
+        let there = self.top + row < self.found.len();
+        if there {
+            self.chosen = self.top + row;
+        }
+        there
+    }
+
+    /// Scrolls to this part of the way down, from 0 to 1.
+    pub fn scroll_to_part(&mut self, part: f64) {
+        self.top = (part * self.last_top() as f64 + 0.5) as usize;
+    }
+
+    /// How far down it is scrolled, from 0 to 1.
+    pub fn scrolled(&self) -> f64 {
+        let last = self.last_top();
+        if last == 0 { 0.0 } else { self.top as f64 / last as f64 }
+    }
+
+    /// The first row when it is scrolled all the way down.
+    fn last_top(&self) -> usize {
+        self.found.len().saturating_sub(self.rows)
+    }
+
+    /// The song on this row of results, and whether it is the chosen one.
+    pub fn row(&self, row: usize) -> Option<(SongId, bool)> {
+        let at = self.top + row;
+        if at < self.found.len() { Some((self.found[at], at == self.chosen)) } else { None }
+    }
+
+    pub fn count(&self) -> usize {
+        self.found.len()
+    }
+
+    /// The chosen song. None if nothing matches.
+    pub fn chosen(&self) -> Option<SongId> {
+        if self.chosen < self.found.len() { Some(self.found[self.chosen]) } else { None }
+    }
+}
+
+/// The nearest number from 0 up to, but not including, `count`. 0 if there is none.
+fn within(at: i64, count: usize) -> usize {
+    if at < 0 || count == 0 { 0 } else if at as usize >= count { count - 1 } else { at as usize }
+}

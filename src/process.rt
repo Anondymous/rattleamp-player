@@ -1,0 +1,190 @@
+//! `rattleamp-decoder`, as a separate process. It gets the open MP3 as its input, locks itself down,
+//! and sends plain bytes back through a pipe. Every call that starts or ends it is in this file, and so are
+//! those for the two files that lead to Rattleamp.exe.
+
+use std::ffi::c_int;
+use std::fs::File;
+use std::io::{PipeReader, Read};
+use std::os::fd::AsRawFd;
+
+use crate::problem::Problem;
+
+const PROGRAM: &str = "rattleamp-decoder";
+/// Linux takes no path that is longer.
+const LONGEST_PATH: usize = 4095;
+const SIGKILL: c_int = 9;
+const POLLIN: i16 = 1;
+
+// The decoder's exit codes, from decoder/decoder.c.
+const FINISHED: c_int = 0;
+const NOTHING_FOUND: c_int = 1;
+const READ_OR_WRITE_FAILED: c_int = 2;
+const NOT_LOCKED_DOWN: c_int = 3;
+
+#[repr(C)]
+struct PollFd { fd: c_int, events: i16, revents: i16 }
+
+unsafe extern "C" {
+    /// From "decoder/start.c": starts this program with one word, this input and this output, and nothing
+    /// else of ours. Both texts are C text. Returns 0, and the new process's number in `pid`, or an error's number.
+    safe fn rattleamp_start(path: &[u8], word: &[u8], input: c_int, output: c_int, pid: &mut c_int) -> c_int
+        requires { (specs.is_c_text path.now) × (specs.is_c_text word.now) };
+    /// It can end this program too, if it is given this program's own number.
+    #[unconfined]
+    safe fn kill(pid: c_int, signal: c_int) -> c_int;
+    safe fn waitpid(pid: c_int, status: &mut c_int, options: c_int) -> c_int;
+    // From "window/wires.c".
+    /// 0 if one of these isn't open.
+    safe fn rattleamp_wires(from: c_int, to: c_int) -> c_int;
+    /// How many bytes were taken or given, or one of the two numbers below.
+    safe fn rattleamp_take(from: c_int, into: &mut [u8]) -> isize;
+    safe fn rattleamp_give(to: c_int, bytes: &[u8]) -> isize;
+    safe fn poll(fds: &mut [PollFd], milliseconds: c_int) -> c_int;
+}
+
+/// What the decoder is asked for.
+#[derive(Clone, Copy)]
+pub enum Job { Sound, Index, Tags, Info, Skin, Loudness }
+
+pub enum Got {
+    Bytes(usize),
+    /// Nothing is ready yet.
+    Nothing,
+    /// The process did all of its work and ended.
+    Finished,
+    Failed(Problem),
+}
+
+pub struct Process {
+    /// 0 once the process has ended and been waited for. Then `read` must not be called again.
+    pid: c_int,
+    pipe: PipeReader,
+}
+
+impl Process {
+    /// Starts at the file's current position, which the process then moves. So two processes at
+    /// once need a file each, and moving the position is only safe after dropping the process.
+    pub fn start(job: Job, song: &File) -> Result<Process, Problem> {
+        let path = match std::env::current_exe() {
+            Ok(own) => own.as_path().with_file_name(PROGRAM).into_os_string().into_vec(),
+            Err(_) => return Err(Problem::computer("Can't find the decoder")),
+        };
+        // C text can't have a zero inside.
+        let mut path = path;
+        if path.contains(&0) || path.len() > LONGEST_PATH {
+            return Err(Problem::computer("Can't find the decoder"));
+        }
+        path.push(0);
+        let (pipe, theirs) = match std::io::pipe() {
+            Ok(both) => both,
+            Err(_) => return Err(Problem::computer("Can't make a pipe to the decoder")),
+        };
+
+        let word: &[u8] = match job {
+            Job::Sound => b"sound\0",
+            Job::Index => b"index\0",
+            Job::Tags => b"tags\0",
+            Job::Info => b"info\0",
+            Job::Skin => b"skin\0",
+            Job::Loudness => b"loudness\0",
+        };
+        let mut pid: c_int = 0;
+        let result = rattleamp_start(&path, word, song.as_raw_fd(), theirs.as_raw_fd(), &mut pid);
+        // The decoder now has the only writing end, so the pipe ends when it does.
+        drop(theirs);
+        if result != 0 {
+            return Err(Problem::Computer(format!("Can't start the decoder (error {})", result)));
+        }
+        Ok(Process { pid, pipe })
+    }
+
+    /// Takes what is ready, and never waits for more. The buffer can't be empty.
+    pub fn read(&mut self, buffer: &mut [u8]) -> Got {
+        if self.pid == 0 {
+            return Got::Failed(Problem::computer("The decoder has already ended"));
+        }
+        let mut one = [PollFd { fd: self.pipe.as_raw_fd(), events: POLLIN, revents: 0 }];
+        if poll(&mut one, 0) <= 0 {
+            return Got::Nothing;
+        }
+        match self.pipe.read(buffer) {
+            Ok(0) => self.ended(),
+            Ok(count) => Got::Bytes(count),
+            Err(_) => {
+                self.end();
+                Got::Failed(Problem::computer("Can't hear from the decoder"))
+            }
+        }
+    }
+
+    fn end(&mut self) {
+        if self.pid > 0 {
+            let mut status: c_int = 0;
+            kill(self.pid, SIGKILL);
+            waitpid(self.pid, &mut status, 0);
+            self.pid = 0;
+        }
+    }
+
+    /// The pipe closed, so the process is ending. How it ended says whether the song was fine.
+    fn ended(&mut self) -> Got {
+        let mut status: c_int = 0;
+        let waited = waitpid(self.pid, &mut status, 0);
+        let own = waited == self.pid;
+        self.pid = 0;
+        if !own {
+            return Got::Failed(Problem::computer("Can't tell how the decoder ended"));
+        }
+        // The low 7 bits are the signal that killed it, and the next byte up is its exit code.
+        let signal = status & 0x7f;
+        let code = (status >> 8) & 0xff;
+        match (signal, code) {
+            (0, FINISHED) => Got::Finished,
+            (0, NOTHING_FOUND) => Got::Failed(Problem::song("This is not an MP3 that can be played")),
+            (0, READ_OR_WRITE_FAILED) => Got::Failed(Problem::song("Can't read this file")),
+            (0, NOT_LOCKED_DOWN) => Got::Failed(Problem::computer("The decoder can't lock itself down here, so it won't run")),
+            _ => Got::Failed(Problem::song("This file is damaged and stopped the decoder")),
+        }
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+const NOTHING_NOW: isize = -1;
+
+/// The files that lead to Rattleamp.exe, which "setup/start" opens for this program. Neither reading nor writing waits.
+pub struct Wires { }
+
+const FROM_WINDOWS: c_int = 3;
+const TO_WINDOWS: c_int = 4;
+
+impl Wires {
+    /// None if this program wasn't started by Rattleamp.exe.
+    pub fn new() -> Option<Wires> {
+        if rattleamp_wires(FROM_WINDOWS, TO_WINDOWS) == 0 { None } else { Some(Wires { }) }
+    }
+
+    /// Takes what has come. None once there will be no more.
+    pub fn take(&self, into: &mut [u8]) -> Option<usize> {
+        if into.is_empty() { Some(0) } else { counted(rattleamp_take(FROM_WINDOWS, into), into.len()) }
+    }
+
+    /// Gives as many of these bytes as there is room for now, and says how many. None if nobody will take them any more.
+    pub fn give(&self, bytes: &[u8]) -> Option<usize> {
+        if bytes.is_empty() { Some(0) } else { counted(rattleamp_give(TO_WINDOWS, bytes), bytes.len()) }
+    }
+}
+
+fn counted(answer: isize, most: usize) -> Option<usize> {
+    if answer == NOTHING_NOW {
+        Some(0)
+    } else if answer > 0 && answer as usize <= most {
+        Some(answer as usize)
+    } else {
+        None
+    }
+}
