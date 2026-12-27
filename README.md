@@ -113,10 +113,10 @@ You need a PC with an Intel or AMD processor. These steps were tried on Ubuntu 2
    ```
 
    Outside Ubuntu and Debian, look for the packages of SDL2 and SDL2_ttf.
-2. **Get Rattleamp.** Download the newest `Rattleamp.zip` from this repo's **Releases**. Only `rattleamp.tar` in it is for Linux. In the folder where the zip is:
+2. **Get Rattleamp.** Download the zip with the highest build number from this repo's **Releases**. Only `rattleamp.tar` in it is for Linux. In the folder where the zip is, with its own name in the first line:
 
    ```
-   unzip Rattleamp.zip rattleamp.tar
+   unzip Rattleamp.build.34.2026-12-26.zip rattleamp.tar
    mkdir -p ~/rattleamp
    tar -xf rattleamp.tar -C ~/rattleamp
    ```
@@ -140,7 +140,7 @@ The compiler and everything it needs go in `~/rattleamp-build` inside Linux. The
 
 ## Build and test
 
-Run these inside Linux, in a copy of this repo there. They need the packages `build-essential`, `python3`, `libsdl2-dev`, `libsdl2-ttf-dev`, `pkg-config` and, for the tests, `ffmpeg`, `xvfb`, `xdotool`, `imagemagick`, `openbox`, `x11-utils`, `libxext-dev` and `xterm`.
+Run these inside Linux, in a copy of this repo there. They need the packages `build-essential`, `python3`, `libsdl2-dev`, `libsdl2-ttf-dev`, `libxext-dev`, `pkg-config` and, for the tests, `ffmpeg`, `xvfb`, `xdotool`, `imagemagick`, `openbox`, `x11-utils` and `xterm`.
 
 - `./build.sh` makes `build/rattleamp`, and beside it the decoder and the fonts. They have to stay together.
 - `./test.sh` builds it and runs every test, without a real screen or speakers. It takes about fifteen minutes. `tests/wsl.sh` tries the windows on a desktop that treats them as the one in WSL does (`tests/wsl desktop.c`), which is odd in ways that have broken this player before.
@@ -152,7 +152,7 @@ Run these inside Linux, in a copy of this repo there. They need the packages `bu
 
 If the compiler is somewhere else, set `RATTLE` to the `rattle` folder of Rattle's source.
 
-To make the installer, run `./pack.sh`. It needs `gcc-mingw-w64-x86-64` too. It puts everything in `build/for Windows`, and the same files in `build/Rattleamp.zip`.
+To make the installer, run `./pack.sh`. It needs `gcc-mingw-w64-x86-64` too. It puts everything in `build/for Windows`, and the same files in one zip, such as `build/Rattleamp build 34 2026-12-26.zip`. The build's number and date come from `setup/build.txt`.
 
 ## How it was made
 

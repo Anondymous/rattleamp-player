@@ -24,7 +24,7 @@ impl Controls {
     /// Makes the list smaller if the window that it is in is taller than the screen, as its corner would then be
     /// out of reach wherever the window goes.
     pub fn fit_list(&mut self) {
-        if self.dock.shape.list != Shown::Open || self.holds_list() {
+        if self.dock.shape.list != Shown::Open || self.holds_window() {
             return;
         }
         let list = self.layout.list;

@@ -6,6 +6,7 @@ rem Installs or updates Rattleamp inside Linux, puts the small program that play
 rem and makes a shortcut on the desktop. It reads only files beside this one, and gives Linux no access to Windows.
 set "FOLDER=%LOCALAPPDATA%\Rattleamp"
 if not exist "%~dp0Rattleamp.exe" (echo Can't find Rattleamp.exe beside this file.& goto failed)
+if not exist "%~dp0build.txt" (echo Can't find build.txt beside this file.& goto failed)
 if not exist "%FOLDER%" mkdir "%FOLDER%" || goto failed
 rem Windows refuses to open a program for changes while it runs. This changes nothing in it.
 if exist "%FOLDER%\Rattleamp.exe" ((call ) 2>nul >>"%FOLDER%\Rattleamp.exe" || (echo Close Rattleamp first, and then run this again.& goto failed))
@@ -21,10 +22,14 @@ wsl -d Ubuntu --cd ~ -e tar -x -C rattleamp-app.new < "%~dp0rattleamp.tar" || go
 wsl -d Ubuntu --cd ~ -e rm -rf rattleamp-app || goto failed
 wsl -d Ubuntu --cd ~ -e mv rattleamp-app.new rattleamp-app || goto failed
 move /y "%FOLDER%\Rattleamp.new" "%FOLDER%\Rattleamp.exe" >nul || goto failed
+rem This says which build is installed. The program doesn't need it.
+copy /y "%~dp0build.txt" "%FOLDER%\build.txt" >nul
 
 powershell -NoProfile -Command "$ErrorActionPreference = 'Stop'; $s = (New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop') + '\Rattleamp.lnk'); $s.TargetPath = $env:FOLDER + '\Rattleamp.exe'; $s.Arguments = ''; $s.WorkingDirectory = $env:FOLDER; $s.Save()" || goto failed
 echo.
-echo Installed. Start it with the Rattleamp shortcut on your desktop.
+echo Installed:
+type "%~dp0build.txt"
+echo Start it with the Rattleamp shortcut on your desktop.
 echo If Windows says that it protected your PC, click "More info" and "Run anyway". That is because the program has no
 echo paid signature. It should ask only once.
 echo To put music in it, run "copy music.cmd". For skins, run "copy skins.cmd".

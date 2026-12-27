@@ -15,7 +15,7 @@ use handle::{RawFont, RawRenderer, RawSurface, RawTexture, RawWindow};
 pub struct Color { pub r: u8, pub g: u8, pub b: u8, pub a: u8 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Rect { pub x: i32, pub y: i32, pub w: i32, pub h: i32 }
 
 impl Rect {

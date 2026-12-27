@@ -7,10 +7,13 @@
 #include <SDL.h>
 #include <SDL_syswm.h>
 #include <SDL_ttf.h>
+#include <X11/Xatom.h>
 #include <X11/Xproto.h>
 #include <X11/Xutil.h>
+#include <X11/extensions/shape.h>
 #include <limits.h>
 #include <stddef.h>
+#include <string.h>
 
 static XErrorHandler usual_handler;
 
@@ -36,6 +39,42 @@ void rattleamp_hints(void) {
     // Pictures go straight to the X server. SDL's other way is through OpenGL, which takes several times as long. SDL
     // avoids that under WSL by itself, but may not see that it is there if WSL can't start Windows programs.
     SDL_SetHint(SDL_HINT_FRAMEBUFFER_ACCELERATION, "0");
+}
+
+static int is_wsl(Display *display) {
+    static int answer = -1;
+    if (answer >= 0) return answer;
+    Window root = DefaultRootWindow(display);
+    Atom type;
+    int format;
+    unsigned long items, after;
+    unsigned char *check = NULL, *name = NULL;
+    // The desktop has a window of its own that says who it is.
+    if (XGetWindowProperty(display, root, XInternAtom(display, "_NET_SUPPORTING_WM_CHECK", False), 0, 1, False, XA_WINDOW,
+                           &type, &format, &items, &after, &check) == Success && check && format == 32 && items == 1
+        && XGetWindowProperty(display, *(Window *)check, XInternAtom(display, "_NET_WM_NAME", False), 0, 16, False, AnyPropertyType,
+                              &type, &format, &items, &after, &name) == Success && name && format == 8) {
+        // Xlib ends it with a zero byte. Before a desktop has said its name, this has no answer yet, and asks again.
+        answer = !strcmp((const char *)name, "Weston WM");
+    }
+    if (check) XFree(check);
+    if (name) XFree(name);
+    return answer > 0;
+}
+
+// WSL's desktop puts each window into one of its own, with room for a shadow around it, also if it has none. It lets the
+// mouse through there, but doesn't tell the X server so. With two windows side by side, the shadow of the upper one then
+// takes the clicks on the edge of the other, such as on the player's X. This tells the X server. Other desktops can have a
+// title bar there, which has to work.
+static void let_mouse_through_shadow(Display *display, Window window) {
+    Window root, parent, *children = NULL;
+    unsigned count, w, h, border, depth;
+    int x, y;
+    if (!is_wsl(display) || !XQueryTree(display, window, &root, &parent, &children, &count)) return;
+    if (children) XFree(children);
+    if (parent == root || !XGetGeometry(display, window, &root, &x, &y, &w, &h, &border, &depth)) return;
+    XRectangle inside = { (short)x, (short)y, (unsigned short)w, (unsigned short)h };
+    XShapeCombineRectangles(display, parent, ShapeInput, 0, 0, &inside, 1, ShapeSet, Unsorted);
 }
 
 // The mouse while it drags one of our windows along. The X server gets its place wrong under WSL then: the desktop counts
@@ -81,6 +120,9 @@ static int listen(void *data, SDL_Event *event) {
         if (now->x != dragged.corner_x || now->y != dragged.corner_y) dragged.moved = 1;
         dragged.corner_x = now->x;
         dragged.corner_y = now->y;
+    } else if (news->type == ReparentNotify || (news->type == ConfigureNotify && !news->xconfigure.send_event)) {
+        // The desktop put it into its own window, or gave it another size there.
+        let_mouse_through_shadow(news->xany.display, news->xany.window);
     } else if (news->type == MotionNotify && news->xmotion.window == dragged.window) {
         dragged.x = dragged.corner_x + news->xmotion.x;
         dragged.y = dragged.corner_y + news->xmotion.y;
@@ -167,7 +209,7 @@ SDL_AudioDeviceID rattleamp_speakers(int rate, Uint16 samples) {
 
 // Lets the desktop move a window when its title bar is dragged, the same way as for any other
 // window. The program then hears nothing until it is let go, so this is not for the list, which docks while it is
-// dragged: the player moves that one.
+// dragged, nor for the player while the list is docked at its side and has to go along: the player moves those itself.
 //
 // SDL only offers this through a function that it calls on each click. It has to be in C, because C
 // must never call into Rattle.

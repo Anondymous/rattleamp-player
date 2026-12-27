@@ -45,7 +45,7 @@ The Windows program is C, which Rattle can't check. Its parts that count and rea
 A proof stops where Rattle ends. For each C function that Rattleamp calls, `src/sdl.rt` or `src/process.rt` promises when it is safe to call. The check takes that at its word, and proves that Rattleamp keeps to it. **If a promise is wrong, or that C code has a mistake of its own, the proofs don't help.** So this is where a memory mistake in Rattleamp would most likely be now:
 
 - **SDL and its text library,** which show the window and play the sound, and what they use themselves. The promises were compared with SDL's source code, and tried with odd numbers. That found three that were wrong. None of them could happen in Rattleamp as it was, and all three were put right.
-- **About 370 lines of C of our own inside Linux,** in `window/window.c`, `window/wires.c` and `decoder/start.c`.
+- **About 410 lines of C of our own inside Linux,** in `window/window.c`, `window/wires.c` and `decoder/start.c`.
 - **About 350 lines that talk to Windows itself,** in `windows/main.c` and `windows/letters.c`. No tool checked these. They were read by reviewers, and run on an imitation of Windows.
 - **The three font files are ours.** The library that reads them isn't made for hostile ones, and they come with Rattleamp.
 - **Windows, pictures and fonts are the real ones.** The check knows that Rattleamp never uses one after ending it, and never ends one twice. It doesn't know that each really came from SDL. That holds because nothing in the code can make one: `./prove.sh` also refuses any `unsafe` code, and anything but the bare names in `src/sdl/handle.rt`.

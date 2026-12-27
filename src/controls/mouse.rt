@@ -40,6 +40,9 @@ impl Controls {
             self.held = Held::Grip { from: self.on_screen_at(x, y), wider: shape.wider, taller: shape.taller, most: self.most_taller() };
         } else if self.layout.handles.iter().any(|area| area.contains(x, y)) {
             self.held = Held::Handle { from: self.on_screen_at(x, y), place: self.list_place(), free: self.dock.shape.apart };
+        } else if self.layout.title_bar.contains(x, y) {
+            let place = self.player_place;
+            self.held = Held::Player { from: (place.0 + x, place.1 + y), place };
         } else if let Some(row) = self.layout.row_at(x, y) {
             let add = x >= self.layout.add_from && playlist.songs().len() > 0;
             match self.song_on(row, playlist) {
@@ -71,7 +74,7 @@ impl Controls {
             Held::Scroll => self.scroll_to(y, playlist),
             Held::Popup { .. } => self.popup_moved(x, y),
             // `follow_mouse` looks after these.
-            Held::Handle { .. } | Held::Grip { .. } | Held::Nothing => {}
+            Held::Handle { .. } | Held::Grip { .. } | Held::Player { .. } | Held::Nothing => {}
         }
     }
 
@@ -79,7 +82,7 @@ impl Controls {
     pub fn let_go_outside(&mut self, playlist: &mut Playlist, window: &Window) {
         match &mut self.held {
             // `follow_mouse` looks after these.
-            Held::Handle { .. } | Held::Grip { .. } => return,
+            Held::Handle { .. } | Held::Grip { .. } | Held::Player { .. } => return,
             Held::Songs(grab) => {
                 let y = grab.at();
                 self.drop_songs(y, playlist);
@@ -106,12 +109,12 @@ impl Controls {
         }
     }
 
-    /// Pulls the list off, moves it or makes it larger, if the mouse holds it. Call this once each turn. It doesn't go by
-    /// events, as those count from the corner of a window that changes or moves meanwhile.
+    /// Pulls the list off, moves it or makes it larger, or moves the player, if the mouse holds it. Call this once each turn.
+    /// It doesn't go by events, as those count from the corner of a window that changes or moves meanwhile.
     pub fn follow_mouse(&mut self, playlist: &mut Playlist, window: &Window) {
         self.follow_outside(playlist, window);
         let from = match self.held {
-            Held::Handle { from, .. } | Held::Grip { from, .. } => from,
+            Held::Handle { from, .. } | Held::Grip { from, .. } | Held::Player { from, .. } => from,
             _ => return,
         };
         let (at, down) = window.mouse();
@@ -125,6 +128,7 @@ impl Controls {
                 let step = self.layout.step;
                 self.dock.resize(wider + steps(by.0, step.0), taller + steps(by.1, step.1), most);
             }
+            Held::Player { place, .. } => self.player_goal = Some((place.0 + by.0, place.1 + by.1)),
             _ => {}
         }
         if !down {
@@ -163,9 +167,14 @@ impl Controls {
         free
     }
 
-    /// Whether the mouse holds the list, to pull it off, to move it or to make it larger.
-    pub fn holds_list(&self) -> bool {
-        matches!(self.held, Held::Handle { .. } | Held::Grip { .. })
+    /// Whether the mouse holds the list, to pull it off, to move it or to make it larger, or holds the player to move it.
+    pub fn holds_window(&self) -> bool {
+        matches!(self.held, Held::Handle { .. } | Held::Grip { .. } | Held::Player { .. })
+    }
+
+    /// Whether the mouse holds the player, with the list docked at its side.
+    pub fn moves_player(&self) -> bool {
+        matches!(self.held, Held::Player { .. })
     }
 
     /// Whether the list is being pulled off or moved.

@@ -2,7 +2,8 @@
  * that works on a usual desktop can still fail there. Written after reading Microsoft's source, but with none of it:
  * https://github.com/microsoft/weston-mirror (xwayland/window-manager.c and rdprail-shell/shell.c).
  *
- *  - Each window sits in one of the desktop's own, with room for a shadow around it.
+ *  - Each window sits in one of the desktop's own, with room for a shadow around it. The mouse goes through that shadow as
+ *    far as the desktop knows, but it never tells the X server. So the shadow takes the clicks on what it covers.
  *  - It says that every window has a frame, also one that wants none. SDL then moves a window up and left by the size
  *    of that frame whenever it moves or resizes it.
  *  - The X server is never told where a "utility" window is. The mouse can't reach what is in it, asking where the mouse
@@ -18,7 +19,6 @@
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
-#include <X11/extensions/shape.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -55,10 +55,6 @@ static void place(const struct one *one) {
     XMoveResizeWindow(display, one->frame, one->utility ? OFF : one->x - MARGIN, one->utility ? OFF : one->y - MARGIN,
                       one->w + 2 * MARGIN, one->h + 2 * MARGIN);
     XMoveResizeWindow(display, one->window, MARGIN, MARGIN, one->w, one->h);
-    /* The mouse goes through the shadow. */
-    XRectangle inside = { MARGIN, MARGIN, one->w, one->h };
-    XShapeCombineRectangles(display, one->frame, ShapeInput, 0, 0, &inside, 1, ShapeSet, 0);
-    XShapeCombineRectangles(display, one->frame, ShapeBounding, 0, 0, &inside, 1, ShapeSet, 0);
 }
 
 static void raise_it(struct one *one) {
@@ -192,6 +188,7 @@ int main(void) {
     XChangeProperty(display, root, atom("_NET_SUPPORTED"), XA_ATOM, 32, PropModeReplace, (unsigned char *)supported, 4);
     Window check = XCreateSimpleWindow(display, root, -10, -10, 1, 1, 0, 0, 0);
     XChangeProperty(display, check, atom("_NET_SUPPORTING_WM_CHECK"), XA_WINDOW, 32, PropModeReplace, (unsigned char *)&check, 1);
+    XChangeProperty(display, check, atom("_NET_WM_NAME"), atom("UTF8_STRING"), 8, PropModeReplace, (const unsigned char *)"Weston WM", 9);
     XChangeProperty(display, root, atom("_NET_SUPPORTING_WM_CHECK"), XA_WINDOW, 32, PropModeReplace, (unsigned char *)&check, 1);
     for (;;) {
         XEvent event;

@@ -95,6 +95,9 @@ enum Held {
     /// already, or once it has been out of reach of the place under the player that it comes from. Until then nothing pulls
     /// it back while it is held.
     Handle { from: (i32, i32), place: (i32, i32), free: bool },
+    /// The player, with the list docked at its side: where the mouse and the player were on the screen then. Without the list
+    /// there, the desktop drags the player.
+    Player { from: (i32, i32), place: (i32, i32) },
     /// The popup, or the key that opens it. `opening` until the mouse has left that key.
     Popup { opening: bool },
     /// The corner of the list: where the mouse was on the screen then, how much larger the list was, and how much
@@ -126,6 +129,8 @@ pub struct Controls {
     pub dock: Dock,
     /// Where the player's window is on the screen.
     pub player_place: (i32, i32),
+    /// Where the mouse has dragged the player, until it was sent there.
+    pub player_goal: Option<(i32, i32)>,
     /// Whether the list should have scrolled while it had no rows.
     unseen: bool,
     /// The chosen row of the menu or the playlists.
@@ -174,6 +179,7 @@ impl Controls {
             popup: None,
             dock: Dock::new(),
             player_place: (0, 0),
+            player_goal: None,
             unseen: false,
             chosen_row: 0,
             note: String::new(),
@@ -213,7 +219,7 @@ impl Controls {
         let was_there = important.is_some_and(|row| row >= self.top && row < self.top + before);
         self.layout = layout;
         // Pulling the list off or making it larger changes the layout too, and goes on.
-        if !self.holds_list() {
+        if !self.holds_window() {
             self.held = Held::Nothing;
         }
         self.popup = None;
@@ -270,7 +276,7 @@ impl Controls {
                 }
             }
             // `follow_mouse` looks after these.
-            Event::MouseMove(..) | Event::MouseUp(..) if self.holds_list() => {}
+            Event::MouseMove(..) | Event::MouseUp(..) if self.holds_window() => {}
             // The button was let go where nobody told us.
             Event::MouseMove(x, y, false) => {
                 self.held = Held::Nothing;
@@ -345,8 +351,8 @@ impl Controls {
         }
     }
 
-    /// The player's title bar was clicked. That closes the popup, as any click beside it does. The list's own title bar
-    /// comes to `press`.
+    /// The desktop took a click on the player's title bar. That closes the popup, as any click beside it does. Clicks on the
+    /// list's own title bar, and on the player's while the list is docked at its side, come to `press`.
     pub fn bar_was_clicked(&mut self) {
         self.popup = None;
         self.focus.clicked(false);

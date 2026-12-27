@@ -10,7 +10,7 @@ rm -rf $music
 mkdir -p $music/{songs,home/skins}
 export HOME=$PWD/$music/home
 for n in $(seq 80); do ln build/tests/long/minute.mp3 "$music/songs/$n.mp3"; done
-gcc -std=gnu11 -O2 -Wall -Wextra -Werror -o $music/desktop "tests/wsl desktop.c" -lX11 -lXext || exit 1
+gcc -std=gnu11 -O2 -Wall -Wextra -Werror -o $music/desktop "tests/wsl desktop.c" -lX11 || exit 1
 $music/desktop > $music/seen &
 desktop=$!
 trap 'kill $player $desktop $screen 2> /dev/null' EXIT
@@ -54,7 +54,17 @@ sleep 0.4; is $list $((x - 400)) $((y + 580)) 724 414 "let go"
 drag $((x - 100)) $((y + 600)) $((x - 150)) $((y + 650)); is $list $((x - 450)) $((y + 630)) 724 414 "dragged by its bar"; waits dock "^dock $((x - 450)),$((y + 630)) "
 drag $((x - 150)) $((y + 650)) $((x + 724 + 300 + 15)) $((y + 20 - 9)); is $list $((x + 724)) $y 724 414 "docked at the right"
 drag $((x + 200)) $((y + 20)) $((x + 160)) $((y + 80)); x=$((x - 40)); y=$((y + 60)); is $window $x $y 724 304 "the player, dragged"; is $list $((x + 724)) $y 724 414 "it goes with the player"
+# The list goes along while the player is still held, and not only once it is let go.
+drag_to $((x + 200)) $((y + 20)) $((x + 240)) $((y - 40)); is $window $((x + 40)) $((y - 60)) 724 304 "the player, held"; is $list $((x + 40 + 724)) $((y - 60)) 724 414 "beside the held player"
+xdotool mousemove $((x + 200)) $((y + 20)); is $window $x $y 724 304 "the player, dragged back"; is $list $((x + 724)) $y 724 414 "back with the player"
+# Held still where the list can't be, past the right edge, it stays docked.
+xdotool mousemove 1960 $((y + 20)); is $window 1760 $y 724 304 "the player, near the right edge"; sleep 0.6
+xdotool mousemove $((x + 200)) $((y + 20)); is $window $x $y 724 304 "the player, back from the right edge"
+xdotool mousemove $((x + 330)) $((y + 20)); is $list $((x + 854)) $y 724 414 "still beside the player after the right edge"; xdotool mousemove $((x + 200)) $((y + 20))
+xdotool mouseup 1; sleep 0.6; is $window $x $y 724 304 "the player, let go"; is $list $((x + 724)) $y 724 414 "with the player that was let go"
 drag $((x + 724 + 300)) $((y + 20)) $((x - 724 + 300 + 11)) $((y + 20 + 8)); is $list $((x - 724)) $y 724 414 "docked at the left"
+# The list's shadow lies over the player's keys at its side, and must not take their clicks.
+xdotool mousemove $((x + 17)) $((y + 25)) click 1; waits list '^list \(What to do\)'; key Escape; waits list '^list \(80 songs'
 drag $((x - 724 + 300)) $((y + 20)) $((x + 300 - 8)) $((y + 324 + 14)); waits dock '^dock under open$'; is $window $x $y 724 718 "docked under the player"
 [ -z "$(list_window)" ] || fail "docked, the list still has a window"
 # Pulled near an edge it jumps to its place before it is let go, and off again when it is pulled on. Nothing of that is needed exactly.
@@ -125,6 +135,11 @@ key ctrl+shift+d; find_list; key k Down Escape; waits look '^look Plain at 825x3
 key k Up Escape; waits look '^look Rattleamp.s own look'; sleep 0.5
 # No window took its time to close where that could be seen.
 [ ! -s $music/seen ] || fail "$(sort $music/seen | uniq -c)"
+
+# The same at the right side, where the player's X is.
+start $music/songs; waits list '80 songs'; at "$window"; x=$X; y=$Y
+drag $((x + 300)) $((y + 324)) $((x + 724 + 300 + 15)) $((y + 20 - 9)); find_list; is $list $((x + 724)) $y 724 414 "docked at the right again"
+click 705 25; ends 50 || fail "the X doesn't work beside the list"
 
 [ $failed = 0 ] && echo "WSL: all tests passed."
 exit $failed

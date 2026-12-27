@@ -59,6 +59,8 @@ impl Drawer {
 /// A window that follows the mouse or the player is sent on at most this often. No screen shows more.
 const BETWEEN_MOVES: Duration = Duration::from_millis(8);
 
+/// The desktop has put a window where it was sent by now, or it won't.
+const ARRIVING: Duration = Duration::from_millis(300);
 /// So long after it opens, a window can still be on its way to its place.
 const OPENING: Duration = Duration::from_millis(300);
 /// The windows that were put out of sight end one by one, each after nobody pressed a key or button for this long.
@@ -110,9 +112,10 @@ impl Pane {
         self.refused = refused;
     }
 
-    /// Moves the window here, unless it was sent here before. Says whether it did.
-    fn send(&mut self, place: (i32, i32)) -> bool {
-        if place == self.place || self.sent.elapsed() < BETWEEN_MOVES {
+    /// Moves the window here, unless it was sent here before. Says whether it did. `along` if the player was just sent off
+    /// too: then this doesn't wait, so that both arrive in one picture.
+    fn send(&mut self, place: (i32, i32), along: bool) -> bool {
+        if place == self.place || !along && self.sent.elapsed() < BETWEEN_MOVES {
             return false;
         }
         self.window.move_to(place);
@@ -131,6 +134,11 @@ pub struct Looks {
     /// The pictures of our own look, for every window that opens.
     art: Art<Canvas>,
     drawer: Drawer,
+    /// Where the player was last sent, and when, until it is there and nobody drags it any more.
+    player_sent: Option<((i32, i32), Instant)>,
+    /// Where the desktop drags the player by. None while the list is docked at its side: the desktop only tells where it dragged
+    /// the player once it is let go, so the list would lag behind. The player then moves both.
+    dragged_by: Option<Rect>,
     /// Only there while the list has a window of its own.
     pane: Option<Pane>,
     finder: Option<FinderPane>,
@@ -156,6 +164,8 @@ impl Looks {
             program: String::from(program),
             drawer: Drawer::new(window, program, &art, controls, 0)?,
             art,
+            player_sent: None,
+            dragged_by: None,
             pane: None,
             finder: None,
             leaving: Vec::new(),
@@ -266,7 +276,8 @@ impl Looks {
         }
         let (player, list) = (controls.player_area(), controls.layout.list);
         let sent = self.pane.as_ref().is_some_and(|pane| pane.place == controls.dock.place);
-        let settled = sent && controls.dock.has_settled(|| window.mouse().1);
+        // While both are dragged, the list stays docked, also where the desktop won't have it, such as past the screen's edge.
+        let settled = sent && !controls.moves_player() && controls.dock.has_settled(|| window.mouse().1);
         if settled {
             self.find_pane(controls);
             let (x, y) = controls.dock.place;
@@ -288,7 +299,7 @@ impl Looks {
             controls.minimized = false;
             self.minimized = true;
         }
-        controls.player_place = window.place();
+        let along = self.move_player(window, controls);
         self.end_leaving(window, controls);
         self.follow_player(window, controls);
         // The size only matters to a skin.
@@ -305,7 +316,6 @@ impl Looks {
             self.shown = wanted;
             let (w, h) = layout.window(wanted.2.apart);
             window.resize(w, h);
-            window.drag_by(&[layout.title_bar]);
             if new_look {
                 self.drawer.set_skin(window, &self.program, controls, scale)?;
             }
@@ -326,9 +336,52 @@ impl Looks {
             controls.fit_list();
             self.forget();
         }
-        self.follow_pane(window, controls, scale);
+        self.follow_pane(window, controls, scale, along);
+        self.choose_who_drags(window, controls);
         self.follow_finder(window, controls);
         Ok(())
+    }
+
+    /// Finds where the player is, or sends it where the mouse has dragged it. Says whether it did that.
+    fn move_player(&mut self, window: &Window, controls: &mut Controls) -> bool {
+        if let Some((_, at)) = self.player_sent {
+            if controls.player_goal.is_some() && at.elapsed() < BETWEEN_MOVES {
+                return false;
+            }
+        }
+        let wanted = controls.player_goal.take();
+        // If the desktop won't have it there, it isn't asked again.
+        let asked = self.player_sent.map(|(place, _)| place);
+        let goal = wanted.filter(|goal| *goal != controls.player_place && Some(*goal) != asked);
+        if let Some(goal) = goal {
+            window.move_to(goal);
+            self.player_sent = Some((goal, Instant::now()));
+        }
+        let here = window.place();
+        controls.player_place = match self.player_sent {
+            // The desktop tells a moment later.
+            Some((place, at)) if place != here && at.elapsed() < ARRIVING => place,
+            _ => {
+                if wanted.is_none() {
+                    self.player_sent = None;
+                }
+                here
+            }
+        };
+        goal.is_some()
+    }
+
+    /// Lets the desktop drag the player by its title bar, unless the list has to go along.
+    fn choose_who_drags(&mut self, window: &Window, controls: &Controls) {
+        let together = self.pane.is_some() && controls.dock.side.is_some();
+        let bar = if together { None } else { Some(controls.layout.title_bar) };
+        if bar != self.dragged_by {
+            self.dragged_by = bar;
+            match bar {
+                Some(bar) => window.drag_by(&[bar]),
+                None => window.drag_by(&[]),
+            }
+        }
     }
 
     /// Opens or closes the window for finding a song.
@@ -408,8 +461,8 @@ impl Looks {
         Ok(FinderPane { view: FinderView::new(&own, &self.program, &self.art)?, window: own })
     }
 
-    /// Opens, moves or closes the list's own window.
-    fn follow_pane(&mut self, window: &Window, controls: &mut Controls, scale: i32) {
+    /// Opens, moves or closes the list's own window. `along` if the player was just sent off.
+    fn follow_pane(&mut self, window: &Window, controls: &mut Controls, scale: i32, along: bool) {
         let shape = controls.dock.shape;
         if !shape.apart || shape.list == Shown::Closed || self.minimized {
             self.close_pane(window, controls);
@@ -417,7 +470,7 @@ impl Looks {
         }
         let place = controls.dock.place;
         if let Some(pane) = &mut self.pane {
-            if pane.send(place) {
+            if pane.send(place, along) {
                 // It only comes to rest after this.
                 controls.dock.has_moved(false);
             }

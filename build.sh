@@ -59,7 +59,7 @@ cp "$out/rattleamp.imports" "$out/imports.o"
 gcc -std=gnu11 -O2 -Wall -Wextra $(pkg-config --cflags sdl2 SDL2_ttf) -c window/window.c -o "$out/window.o"
 gcc -std=gnu11 -O2 -Wall -Wextra -c decoder/start.c -o "$out/start.o"
 gcc -std=gnu11 -O2 -Wall -Wextra -c window/wires.c -o "$out/wires.o"
-gcc "$out/imports.o" "$out/window.o" "$out/start.o" "$out/wires.o" -o "$out/image" -Wl,--build-id=sha1 $(pkg-config --libs sdl2 SDL2_ttf) -lX11
+gcc "$out/imports.o" "$out/window.o" "$out/start.o" "$out/wires.o" -o "$out/image" -Wl,--build-id=sha1 $(pkg-config --libs sdl2 SDL2_ttf) -lX11 -lXext
 # SDL needs more stack than the 100 KiB that Rattle gives C by default.
 step link rattleamp --unproved --foreign-stack 2097152 --image "$out/image" "${objects[@]}"
 install -m 755 "$out/rattleamp.link" build/rattleamp
